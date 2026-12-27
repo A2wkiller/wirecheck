@@ -402,6 +402,87 @@ def test_wc104_silent_for_other_scopes_when_names_can_be_injected(repo, header):
     assert not findings_for(repo.check(), "WC104")
 
 
+@pytest.mark.parametrize("handler", ["NameError", "(NameError, AttributeError)", "builtins.NameError"])
+def test_wc104_silent_for_a_name_guarded_by_name_error(repo, handler):
+    source = f"import builtins\n\n\ndef probe():\n    try:\n        return get_ipython()\n    except {handler}:\n        return misspeled\n"
+    repo.write({"app/api.py": source})
+    for _ in range(2):  # the second run reads the parse cache
+        (f,) = findings_for(repo.check(), "WC104")
+        assert "`misspeled`" in f.message
+
+
+@pytest.mark.parametrize("handler", ["Exception", "mymodule.NameError"])
+def test_wc104_other_handlers_do_not_guard_a_name(repo, handler):
+    source = f"import mymodule\n\ntry:\n    x = misspeled\nexcept {handler}:\n    x = None\n"
+    repo.write({"app/api.py": source})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`misspeled`" in f.message
+
+
+# New tests for WC105 attribute error suppression
+def test_wc105_silent_for_builtins_attribute_error(repo):
+    """Qualified `except builtins.AttributeError` should suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import builtins
+
+                from app.e import M
+
+                def g(m: M):
+                    try:
+                        m.nope()
+                    except builtins.AttributeError:
+                        pass
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc105_custom_module_attribute_error_does_not_suppress(repo):
+    """A custom exception named AttributeError from another module must NOT suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import mymodule
+
+                from app.e import M
+
+                def g(m: M):
+                    try:
+                        m.nope()
+                    except mymodule.AttributeError:
+                        pass
+            """,
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC105")
+    assert "`m.nope`" in f.message
+
+
+def test_wc105_contextlib_suppress_builtins_attribute_error(repo):
+    """contextlib.suppress(builtins.AttributeError) should suppress WC105."""
+    repo.write(
+        {
+            "app/e.py": "class M:\n    def send(self):\n        return 1\n",
+            "app/u.py": """
+                import contextlib
+                import builtins
+
+                from app.e import M
+
+                def g(m: M):
+                    with contextlib.suppress(builtins.AttributeError):
+                        m.nope()
+            """,
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 # WC105 ------------------------------------------------------------------------------
 def test_wc105_hallucinated_method_on_typed_attribute(repo):
     repo.write(
