@@ -837,6 +837,140 @@ def test_a_partial_run_backs_a_claim_that_does_not_say_all(tmp_path):
     assert v.status == "backed"
 
 
+# ------------------------------------------------------- no new dependencies (issue #272)
+def reqs(added: list[str], removed: list[str] | None = None, path: str = "requirements.txt") -> C.FileDiff:
+    return C.FileDiff(path, added=added, removed=removed or [])
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "No new dependencies were added.",
+        "No breaking changes and no new dependencies.",
+        "Fixed the retry loop without adding dependencies.",
+        "I did not add any dependencies.",
+        "I didn't add any new dependencies.",
+    ],
+)
+def test_no_new_dependencies_is_contradicted_by_a_new_requirement(message):
+    assert ("no_deps", "", "") in kinds(message)
+    assert bad(message, ev(reqs(["httpx>=0.27"]))) == ["WC602"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "No new dependencies except `httpx`.",
+        "No new dependencies, but `httpx` is now required.",
+        "This should work without adding dependencies.",
+        "No new dependencies on the database layer.",
+        "- [ ] No new dependencies",
+    ],
+)
+def test_exceptions_plans_and_design_notes_are_not_dependency_claims(message):
+    assert bad(message, ev(reqs(["httpx>=0.27"]))) == []
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        reqs(["requests==2.32"], ["requests==2.31"]),
+        reqs(["Typing_Extensions>=4.12"], ["typing-extensions>=4.0"]),
+        reqs(["# httpx is not needed", "", "-r base.txt", "--hash=sha256:abc"]),
+        reqs(["httpx"], path="docs/notes.txt"),
+    ],
+)
+def test_a_changed_version_or_comment_is_not_a_new_dependency(diff):
+    assert bad("No new dependencies were added.", ev(diff)) == []
+
+
+def test_a_requirement_that_moves_between_files_is_not_new():
+    moved = [reqs([], ["pytest"]), reqs(["pytest"], path="requirements/dev.txt")]
+    assert bad("No new dependencies.", ev(*moved)) == []
+
+
+def test_a_package_that_another_manifest_declared_is_not_new(tmp_path):
+    repo = Repo(tmp_path)
+    repo.write(
+        {
+            "pyproject.toml": '[project]\nname = "shop"\nversion = "1"\ndependencies = ["requests>=2"]\n',
+            "requirements.txt": "flask\n",
+        }
+    ).commit()
+    repo.write({"requirements.txt": "flask\nrequests\n"})
+    assert findings_for(repo.check(report="No new dependencies were added."), "WC602") == []
+    repo.write({"requirements.txt": "flask\nrequests\nhttpx\n"})
+    (f,) = findings_for(repo.check(report="No new dependencies were added."), "WC602")
+    assert "`httpx`" in f.message and "`requests`" not in f.message
+
+
+@pytest.mark.parametrize(
+    "idna",
+    [
+        ["idna==3.7", "    # via requests"],
+        ["idna==3.7  # via requests"],
+        ["idna==3.7 \\", "    --hash=sha256:abc", "    # via", "    #   anyio", "    #   requests"],
+        ["idna==3.7", "    # via", "    #   -c constraints.txt", "    #   requests"],
+    ],
+)
+def test_a_package_that_pip_compile_brought_along_is_not_new(idna):
+    bumped = reqs(["requests==2.32", "    # via -r requirements.in", *idna], ["requests==2.31"])
+    assert bad("No new dependencies were added.", ev(bumped)) == []
+
+
+@pytest.mark.parametrize(
+    "httpx",
+    [
+        ["httpx==0.27", "    # via -r requirements.in"],
+        ["httpx==0.27  # via -r requirements.in"],
+        ["httpx==0.27", "    # via", "    #   -r requirements.in", "    #   openai"],
+        ["httpx==0.27", "    # via shop (pyproject.toml)"],
+        ["httpx==0.27", "", "# via requests"],
+    ],
+)
+def test_a_package_that_someone_asked_for_is_new_in_a_pip_compile_file(httpx):
+    assert bad("No new dependencies were added.", ev(reqs(httpx))) == ["WC602"]
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_the_whole_pip_compile_file_says_who_asked(tmp_path, staged):
+    # git shows only `+idna==3.7` here: the `# via requests` below it was already there, for urllib3.
+    repo = Repo(tmp_path)
+    old = "requests==2.31\n    # via -r requirements.in\nurllib3==1.26\n    # via requests\n"
+    repo.write({"requirements.txt": old}).commit()
+    new = old.replace("urllib3==1.26\n", "idna==3.7\n    # via requests\nurllib3==2.2\n")
+    repo.write({"requirements.txt": new})
+    repo.git("add", "-A")
+    assert findings_for(repo.check(report="No new dependencies were added.", staged=staged), "WC602") == []
+
+
+@pytest.mark.parametrize(
+    ("path", "rules"),
+    [
+        ("tests/fixtures/requirements.txt", []),
+        ("tests/fixtures/shop/requirements/dev.txt", []),
+        ("tests/requirements.txt", ["WC602"]),
+    ],
+)
+def test_requirements_in_test_data_are_not_dependencies(path, rules):
+    assert bad("No new dependencies were added.", ev(reqs(["httpx"], path=path))) == rules
+
+
+def test_a_rewritten_requirements_file_without_git_settles_nothing(tmp_path):
+    def verdict(name, inp):
+        log = [
+            _user("fix it"),
+            _tool("1", name, {"file_path": "/r/requirements.txt", **inp}),
+            _say("No new dependencies."),
+        ]
+        report, edits, _ = C.read_transcript(_transcript(tmp_path, *log))
+        (v,) = C.check_report(report, C.Evidence(files=edits, truncated=True))[0]
+        return v.status
+
+    assert verdict("Write", {"content": "flask\nrequests==2.32\n"}) == "unknown"
+    assert verdict("Edit", {"old_string": "flask", "new_string": "flask\nhttpx"}) == "contradicted"
+
+
 @pytest.mark.parametrize("command", ["uvx pytest -k cart", 'bash -c "pytest -k cart"'])
 def test_a_wrapped_partial_run_is_partial(command):
     assert C._test_command(command) == ("pytest", True, True)

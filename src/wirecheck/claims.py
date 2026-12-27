@@ -27,6 +27,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .deps import _names_from_requirements
 from .model import Finding, Severity
 
 UNBACKED = "WC601"
@@ -42,6 +43,8 @@ class FileDiff:
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     old_path: str = ""  # renamed: the path before the rename
+    text: str | None = None  # the whole file after the change; read for requirements files only
+    overwritten: bool = False  # written as a whole, and the content before is not known
 
 
 @dataclass
@@ -58,6 +61,7 @@ class Evidence:
     test_runs: list[TestRun] | None = None  # None: no transcript, so unknown
     broken_callers: list[Finding] = field(default_factory=list)  # WC202/WC203 from the engine
     truncated: bool = False  # some patches are missing (very large PR)
+    known_dependencies: set[str] = field(default_factory=set)  # declared in any manifest before the change
 
     def added_text(self) -> str:
         return "\n".join(line for f in self.files for line in f.added)
@@ -344,6 +348,8 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
             for key in ("new_string", "content", "new_source"):
                 if isinstance(edit.get(key), str):
                     fd.added.extend(edit[key].splitlines())
+            if isinstance(edit.get("content"), str):
+                fd.overwritten = True
             if isinstance(edit.get("old_string"), str):
                 fd.removed.extend(edit["old_string"].splitlines())
     runs = []
@@ -360,7 +366,7 @@ def read_transcript(path: str | Path) -> tuple[str, list[FileDiff], list[TestRun
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | compat
+    kind: str  # tests | docs | file | symbol | tests_pass | compat | no_deps
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
@@ -436,6 +442,19 @@ _TESTS_PASS = re.compile(
 _COMPAT = re.compile(
     r"\b(no breaking changes?|non[- ]breaking|backwards?[- ]compatib(le|ility)|fully compatible|"
     r"without breaking (any )?(existing )?(callers|code|api|changes))\b",
+    re.IGNORECASE,
+)
+_NO_DEPS = re.compile(
+    r"\b(?:no (?:new|additional|extra) (?:dependencies|deps)|"
+    r"without (?:adding|introducing) (?:any )?(?:(?:new|additional|extra) )?(?:dependencies|deps)|"
+    r"(?:did not|didn't) (?:add|introduce) (?:any )?(?:(?:new|additional|extra) )?(?:dependencies|deps))\b"
+    r"(?!\s+(?:on|between)\b)",  # "no new dependencies on the database layer" is about the design
+    re.IGNORECASE,
+)
+# A plan, or a sentence that names its own exception.
+_NOT_NO_DEPS = re.compile(
+    r"\b(?:should|could|would|will|might|may|must|needs? to|plan(?:ned|s)?|todo|if|"
+    r"except|other than|besides|apart from|aside from|beyond|unless|but)\b",
     re.IGNORECASE,
 )
 _NEW_CODE = re.compile(r"\b[Aa] new\s+(?:[\w-]+\s+){0,2}?`([^`\n]{1,80})`")
@@ -522,6 +541,8 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             and not re.search(r"\b(is|are|was|this is) (a )?breaking\b", st, re.IGNORECASE)
         ):
             add(Claim("compat", no, st))
+        if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
+            add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
         if _TESTS_PASS.search(st):
@@ -660,6 +681,44 @@ def _closest(name: str, text: str) -> str | None:
     return best[0] if best else None
 
 
+_REQUIREMENTS = re.compile(r"(^|/)[^/]*requirements[^/]*\.txt$|(^|/)requirements/[^/]+\.txt$", re.IGNORECASE)
+
+
+_TEST_DATA = re.compile(r"(^|/)(?:(?:__)?fixtures?(?:__)?|test[-_]?data|tests?/data)/", re.IGNORECASE)
+_PACKAGE = re.compile(r"[A-Za-z0-9][\w.-]*(?:\[[^\]]*\])?")
+
+
+def is_requirements(path: str) -> bool:
+    path = path.replace("\\", "/")
+    return bool(_REQUIREMENTS.search(path)) and not _TEST_DATA.search(path)
+
+
+def _brought_along(lines: list[str]) -> set[str]:
+    """Packages that are only there for other packages, by the `# via` comments of pip-compile and uv."""
+    entries: list[tuple[set[str], list[str]]] = []  # names, and who asked for them
+    in_via = False
+    for line in lines:
+        if names := _names_from_requirements([line]):
+            entries.append((names, []))
+            in_via = False
+        elif not line[:1].isspace():  # the comment of an entry is indented
+            in_via = False
+            continue
+        comment = line.partition("#")[2].strip()
+        if m := re.match(r"via\b(.*)", comment):
+            in_via, comment = True, m.group(1)
+        if in_via and entries:
+            sources = [s.strip() for s in comment.split(",")]
+            entries[-1][1].extend(s for s in sources if s and not s.startswith("-c "))  # a constraint asks for nothing
+    along: set[str] = set()
+    asked: set[str] = set()
+    for names, sources in entries:
+        # `-r requirements.in` and `shop (pyproject.toml)` are a person's choice, `requests` is a package.
+        only_packages = bool(sources) and all(_PACKAGE.fullmatch(s) for s in sources)
+        (along if only_packages else asked).update(names)
+    return along - asked
+
+
 _WHOLE_SUITE = re.compile(r"\b(?:all|every|full|entire|whole)\b", re.I)
 
 
@@ -781,6 +840,17 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             f = ev.broken_callers[0]
             return Verdict(claim, "contradicted", f"{f.path}:{f.line} {f.message}")
         return Verdict(claim, "unknown", "no broken caller found")
+    if claim.kind == "no_deps":
+        reqs = [f for f in files if is_requirements(f.path)]
+        if any(f.overwritten for f in reqs):
+            return Verdict(claim, "unknown", "a requirements file was rewritten and its old content is not known")
+        # A new version or a move to another file is not a new package.
+        old = ev.known_dependencies.union(*(_names_from_requirements(f.removed) for f in reqs))
+        for f in reqs:
+            along = _brought_along(f.added if f.text is None else f.text.splitlines())
+            if new := sorted(_names_from_requirements(f.added) - old - along):
+                return Verdict(claim, "contradicted", f"`{f.path}` adds {', '.join(f'`{n}`' for n in new[:3])}")
+        return Verdict(claim, "unknown", "no new package in a requirements file; other manifests are not compared")
     return Verdict(claim, "unknown", "")
 
 
@@ -791,6 +861,7 @@ _LABEL = {
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
     "compat": "nothing breaks",
+    "no_deps": "no dependency was added",
 }
 
 
