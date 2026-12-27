@@ -1183,3 +1183,105 @@ def test_wc403_reparses_stale_monkeypatch_cache(tmp_path):
     cache.write_text(json.dumps(saved), encoding="utf-8")
     hits = findings_for(repo.check(use_cache=True), "WC403")
     assert [f.symbol for f in hits] == ["test_save"]
+
+    # WC100: merge conflict markers in non-Python files
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["config.yaml", "README.md", "settings.json", "config.txt"],
+)
+def test_wc100_non_python_merge_conflict(repo, path):
+    repo.write({path: ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    (f,) = findings_for(repo.check(), "WC100")
+
+    assert f.path == path
+    assert f.line == 1
+    assert f.severity.value == "error"
+    assert "merge conflict" in f.message.lower()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Heading\n=======\n",
+        "<<<<<<< HEAD\n",
+        ">>>>>>> feature\n",
+        "<<<<<<< HEAD\n=======\n",
+        "=======\n>>>>>>> feature\n",
+        ">>>>>>> feature\n=======\n<<<<<<< HEAD\n",
+    ],
+)
+def test_wc100_ignores_incomplete_merge_conflicts(repo, content):
+    repo.write({"README.rst": content})
+
+    assert not findings_for(repo.check(), "WC100")
+
+
+def test_wc100_ignores_existing_merge_conflicts(repo):
+    content = "<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n"
+    repo.write({"config.yaml": content}).commit()
+    repo.write({"config.yaml": content + "\n# Updated\n"})
+
+    assert not findings_for(repo.check(), "WC100")
+
+
+def test_wc100_non_python_conflict_without_contracts(repo):
+    repo.write({"config.yaml": ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    (f,) = findings_for(repo.check(include_contracts=False), "WC100")
+    assert f.path == "config.yaml"
+    assert f.severity.value == "error"
+
+
+def test_wc100_staged_non_python_merge_conflict(repo):
+    repo.write({"config.yaml": ("<<<<<<< HEAD\ntimeout: 30\n=======\ntimeout: 60\n>>>>>>> feature\n")})
+
+    repo.git("add", "config.yaml")
+    repo.write({"config.yaml": "timeout: 60\n"})
+
+    (f,) = findings_for(repo.check(staged=True), "WC100")
+    assert f.path == "config.yaml"
+    assert f.line == 1
+    assert f.severity.value == "error"
+
+
+@pytest.mark.parametrize("path", ["vendor/x.yml", "node_modules/x.yml"])
+def test_wc100_ignores_excluded_merge_conflicts(repo, path):
+    repo.write(
+        {
+            ".wirecheck.toml": 'exclude = ["vendor/*", "node_modules/*"]\n',
+            path: "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+            "config.yml": "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+        }
+    )
+
+    found = findings_for(repo.check(), "WC100")
+    assert {f.path for f in found} == {"config.yml"}
+
+
+def test_wc100_non_python_files_do_not_increase_file_count(repo):
+    repo.write(
+        {
+            "app/pay.py": "def charge(amount):\n    return amount * 200\n",
+            "config.yml": "<<<<<<< HEAD\nvalue: 1\n=======\nvalue: 2\n>>>>>>> feature\n",
+            "README.md": "# Documentation\n",
+        }
+    )
+
+    result = repo.check()
+    assert result.files_checked == ["app/pay.py"]
+    assert any(f.path == "config.yml" for f in findings_for(result, "WC100"))
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_module_renamed_to_another_file_type_is_still_deleted(repo, staged):
+    repo.write(
+        {"app/fees.py": "def fee(amount):\n    return amount * 3\n", "app/bill.py": "from app.fees import fee\n"}
+    )
+    repo.commit()
+    repo.git("mv", "app/fees.py", "app/fees.txt")
+
+    (f,) = findings_for(repo.check(staged=staged), "WC203")
+    assert f.path == "app/bill.py"
