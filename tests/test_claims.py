@@ -1740,6 +1740,7 @@ def test_version_statement_is_not_a_claim(message):
         ("package.json", '  "version": "1.2.0",'),
         ("setup.cfg", "version = 1.2.0"),
         ("src/app/__init__.py", '__version__ = "1.2.0"'),
+        ("chart/values.yaml", "tag: v1.2.0"),
     ],
 )
 def test_version_claim_backed(path, line):

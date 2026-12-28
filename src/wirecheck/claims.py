@@ -1673,7 +1673,7 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
             return Verdict(claim, "unknown", f"`{claim.target}` may be built from a name in the change")
         return Verdict(claim, "unbacked", f"`{claim.target}` appears in no added line of the change")
     if claim.kind == "version":
-        pattern = re.compile(rf"(?<![\w.]){re.escape(claim.target)}(?![\w.])")
+        pattern = re.compile(rf"(?<![\w.])v?{re.escape(claim.target)}(?![\w.])")
         for file in files:
             if any(pattern.search(line) for line in file.added):
                 return Verdict(claim, "backed", f"`{claim.target}` appears in added lines of `{file.path}`")
