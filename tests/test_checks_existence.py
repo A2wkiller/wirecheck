@@ -419,6 +419,46 @@ def test_wc104_other_handlers_do_not_guard_a_name(repo, handler):
     assert "`misspeled`" in f.message
 
 
+# A name that a function binds itself is not the module of that name.
+@pytest.mark.parametrize(
+    "body",
+    [
+        "def f(config):\n    config.load(1)\n    return config.debug\n",
+        "def f(rows):\n    key, config = rows[0]\n    config.load(1)\n    return config.debug\n",
+        "def f(rows):\n    for config in rows:\n        config.load(config.debug)\n",
+        "def f(rows):\n    return [config.load(config.debug) for config in rows]\n",
+        "def f(path):\n    with open(path) as config:\n        config.load(config.debug)\n",
+        "def f(config):\n    def inner():\n        config.load(1)\n        return config.debug\n\n    return inner\n",
+        "def f():\n    try:\n        return 1\n    except ValueError as config:\n        return config.debug\n",
+        "def f(load):\n    return load(1)\n",
+        "config = config.load()\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "for config in ():\n    print(config.debug)\n",
+    ],
+)
+def test_a_local_name_hides_the_import(repo, body):
+    repo.write({"app/__init__.py": "", "app/config.py": "def load():\n    return 1\n"}).commit()
+    repo.write({"app/use.py": "from app import config\nfrom app.config import load\n\n\n" + body})
+    for _ in range(2):  # the second run reads the parse cache
+        assert not {"WC103", "WC201"} & set(repo.rules())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "from app import config\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "from app import config\n\n\ndef g(config):\n    return config\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "def f():\n    from app import config\n\n    config.load(1)\n    return config.debug\n",
+        "def f():\n    try:\n        return 1\n    except ValueError as exc:\n        from app import config\n\n        config.load(1)\n        return config.debug, exc\n",
+        "from app import config\n\n\nclass A:\n    config = 1\n\n    def f(self):\n        config.load(1)\n        return config.debug\n",
+    ],
+    ids=["plain", "hidden elsewhere", "local import", "import in a handler", "class attribute"],
+)
+def test_the_import_is_still_checked_where_nothing_hides_it(repo, body):
+    repo.write({"app/__init__.py": "", "app/config.py": "def load():\n    return 1\n"}).commit()
+    repo.write({"app/use.py": body})
+    assert {"WC103", "WC201"} <= set(repo.rules())
+
+
 # New tests for WC105 attribute error suppression
 def test_wc105_silent_for_builtins_attribute_error(repo):
     """Qualified `except builtins.AttributeError` should suppress WC105."""

@@ -237,7 +237,7 @@ def _scan_comments(
 class _Scope:
     """One Python namespace: which names a load in it can see."""
 
-    __slots__ = ("kind", "parent", "bound")
+    __slots__ = ("kind", "parent", "bound", "imported", "assigned")
 
     def __init__(self, kind: str, parent: _Scope | None = None) -> None:
         # "module", "class", "function" (also lambda), "comprehension", or "block": the extra
@@ -245,16 +245,26 @@ class _Scope:
         self.kind = kind
         self.parent = parent
         self.bound: set[str] = set()
+        self.imported: set[str] = set()  # names that an import binds here
+        self.assigned: set[str] = set()  # names that anything else binds here
 
-    def sees(self, name: str) -> bool:
+    def binder(self, name: str) -> _Scope | None:
+        """The namespace that a load of `name` from here reads."""
         scope: _Scope | None = self
         class_visible = True  # a class body sees its own names, the scopes nested in it do not
         while scope is not None:
             if name in scope.bound and (scope.kind != "class" or class_visible):
-                return True
+                return scope
             class_visible = class_visible and scope.kind == "block"
             scope = scope.parent
-        return False
+        return None
+
+    def hides(self, name: str) -> bool:
+        """`name` may not be the import or the definition of the module: something else is bound to it."""
+        scope = self.binder(name)
+        if scope is None or name not in scope.imported:
+            return scope is not None and scope.kind != "module"
+        return name in scope.assigned  # `config = config.load()` after `from app import config`
 
 
 class _Collector(ast.NodeVisitor):
@@ -281,6 +291,8 @@ class _Collector(ast.NodeVisitor):
         self.own_name = ""  # the module-level function whose body is being read
         self.module_scope = self.scope = _Scope("module")
         self.scoped_loads: list[tuple[NameUse, _Scope]] = []
+        self.attr_scopes: list[_Scope] = []  # where each of `mod.attr_refs` stands
+        self.call_scopes: list[_Scope] = []  # where each of `mod.name_calls` stands
         self.bound_lines: dict[str, int] = {}  # name -> line of its first binding
         self.annotation_depth = 0
         self.name_error_depth = 0  # inside `try: ... except NameError` and friends
@@ -328,15 +340,16 @@ class _Collector(ast.NodeVisitor):
         self.mod.bound_names.add(name)
         self.bound_lines.setdefault(name, line)
 
-    def _scope_bind(self, name: str, line: int) -> None:
+    def _scope_bind(self, name: str, line: int, imported: bool = False) -> None:
         self._record_bound(name, line)
         scope = self.scope
         while scope.kind == "block" and scope.parent is not None:
             scope = scope.parent
         scope.bound.add(name)
+        (scope.imported if imported else scope.assigned).add(name)
 
-    def _bind(self, name: str, line: int) -> None:
-        self._scope_bind(name, line)
+    def _bind(self, name: str, line: int, imported: bool = False) -> None:
+        self._scope_bind(name, line, imported)
         if self._at_top:
             self.mod.top_bound.add(name)
 
@@ -642,7 +655,7 @@ class _Collector(ast.NodeVisitor):
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             local = alias.asname or alias.name.split(".")[0]
-            self._bind(local, node.lineno)
+            self._bind(local, node.lineno, imported=True)
             self.mod.imports.append(
                 ImportRef(
                     module=alias.name,
@@ -681,7 +694,7 @@ class _Collector(ast.NodeVisitor):
                 )
                 continue
             local = alias.asname or alias.name
-            self._bind(local, node.lineno)
+            self._bind(local, node.lineno, imported=True)
             self.mod.imports.append(
                 ImportRef(
                     module=target,
@@ -861,6 +874,7 @@ class _Collector(ast.NodeVisitor):
             self.mod.foreign_attr_stores.add(node.attr)
         if isinstance(node.value, ast.Name) and isinstance(node.ctx, ast.Load):
             self.mod.attr_refs.append(AttrRef(node.value.id, node.attr, node.lineno))
+            self.attr_scopes.append(self.scope)
         self.generic_visit(node)
 
     def visit_arg(self, node: ast.arg) -> None:
@@ -955,6 +969,7 @@ class _Collector(ast.NodeVisitor):
                 if not any(head in env for env in self.envs[1:]):  # a local name hides the import
                     arg_type = self._receiver_type(first)
             self.mod.name_calls.append(NameCall(callee, site, arg_type))
+            self.call_scopes.append(self.scope)
         fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
         if fname == "print" and isinstance(func, ast.Name) and _is_log_print(node):
             self.mod.print_calls.append(node.lineno)
@@ -1076,7 +1091,16 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])
         for use, scope in collector.scoped_loads
-        if use.name in mod.bound_names and not scope.sees(use.name)
+        if use.name in mod.bound_names and scope.binder(use.name) is None
+    ]
+    # Only now is every scope complete: a name may be bound below the line that uses it.
+    mod.attr_refs = [
+        r for r, scope in zip(mod.attr_refs, collector.attr_scopes, strict=True) if not scope.hides(r.base)
+    ]
+    mod.name_calls = [
+        c
+        for c, scope in zip(mod.name_calls, collector.call_scopes, strict=True)
+        if not scope.hides(c.callee.split(".")[0])
     ]
     # `__getattr__, __dir__, _ = lazy.attach(...)` binds it without a definition.
     mod.has_module_getattr = "__getattr__" in mod.symbols or "__getattr__" in mod.top_bound
