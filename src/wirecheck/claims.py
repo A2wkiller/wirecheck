@@ -668,7 +668,7 @@ _DEP_CLAUSE_BREAK = re.compile(r"[,;:]|\s[\u2013\u2014-]\s")
 _SHARED_OR = re.compile(r"^\s*(?:,?\s+)?(?:or|nor)\s+$", re.IGNORECASE)
 # "Bumped the version to 1.2.0": the project's own version, not a package's.
 _BUMP_VERSION = re.compile(
-    rf"\b(?:bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|rais(?:e|es|ed|ing)|set|mov(?:e|es|ed|ing))\b"
+    r"\b(?:bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|rais(?:e|es|ed|ing)|set|mov(?:e|es|ed|ing))\b"
     r"[^.;:\n]{0,30}?\bversion\b[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
     re.IGNORECASE,
 )
