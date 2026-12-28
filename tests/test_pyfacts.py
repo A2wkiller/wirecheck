@@ -335,6 +335,13 @@ def test_test_facts_count_assertions_and_skips():
         ("# left as an exercise", "you would implement"),
         ("# ... (unchanged)", "rest unchanged"),
         ("# quick hack until the API is ready", "XXX/HACK"),
+        ("# TBD", "TBD"),
+        ("# tbd: decide the retry count", "TBD"),
+        ("# stubbed out", "stubbed out"),
+        ("    # Stubbed out until the queue exists", "stubbed out"),
+        ("# not production ready", "not production ready"),
+        ("# Not production-ready yet", "not production ready"),
+        ("# this is not yet production ready", "not production ready"),
     ],
 )
 def test_give_up_markers(text, label):
@@ -368,6 +375,12 @@ def test_give_up_markers(text, label):
         "# The left-hand exercise builds shoulder strength",
         "the value is unchanged",
         "# The quick hackathon starts tomorrow",
+        "# TBDMS ether protects the alcohol",
+        "# tbd_count = 3",
+        "# the network layer is stubbed in tests",
+        "# stub out the clock in this test",
+        "# the build is production ready",
+        "# ship a production-ready image",
     ],
 )
 def test_give_up_markers_ignore_ordinary_comments(text):
