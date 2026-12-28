@@ -1807,3 +1807,22 @@ def test_a_version_claim_does_not_cross_a_full_stop():
 def test_a_version_from_clause_still_needs_its_number_in_the_change():
     evidence = ev(C.FileDiff("pyproject.toml", added=['version = "1.1.0"']))
     assert bad("Bumped the version from 1.1.0 to 1.2.0", evidence) == ["WC601"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("The test suite is green.", True),
+        ("All tests are now green.", True),
+        ("Tests are all passing.", True),
+        ("Tests: 12 passed, 0 failed.", True),
+        ("I ran the tests and they all pass.", True),
+        ("The tests should pass.", False),
+        ("2 of 12 tests pass.", False),
+        ("12 of 12 tests pass.", True),
+        ("Tests: 12 passed, 1 failed.", False),
+        ("12 tests pass.", True),
+    ],
+)
+def test_tests_pass_phrasing(message, expected):
+    assert (("tests_pass", "", "") in kinds(message)) is expected
