@@ -147,6 +147,21 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    (
+        "TBD",
+        # A word such as TBDMS is a chemical group, not a marker
+        re.compile(r"(?<![A-Za-z])TBD(?![A-Za-z])", re.IGNORECASE),
+    ),
+    (
+        "stubbed out",
+        # A line that opens by saying the work is stubbed out, not a test double
+        # that is stubbed, as in "the network layer is stubbed in tests"
+        re.compile(r"(?m:^[^\w\n]*stubbed out\b)", re.IGNORECASE),
+    ),
+    (
+        "not production ready",
+        re.compile(r"\bnot (?:yet )?production[- ]ready\b", re.IGNORECASE),
+    ),
 ]
 
 SKIP_NAMES = ("skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure")
