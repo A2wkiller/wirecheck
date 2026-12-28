@@ -15,6 +15,7 @@ No model calls, no API key, no dependencies. Your code is parsed, never executed
 | watch it catch a mistake | `uvx wirecheck demo` |
 | know how often your agent really tested its work | `uvx wirecheck` |
 | check your uncommitted changes | `uvx wirecheck check` |
+| check your last five commits | `uvx wirecheck check --base HEAD~5` |
 | stop Claude Code from finishing with errors | `pip install wirecheck`, then `wirecheck install claude` |
 
 Python 3.11+ and Git.

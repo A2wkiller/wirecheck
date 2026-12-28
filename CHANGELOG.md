@@ -23,6 +23,8 @@
   check (#218).
 
 **Fewer false alarms**
+- WC103, WC201 and WC203 know that a parameter or a local variable hides an import or a function of the same name.
+  Before, `config.debug` in `def f(config):` was looked up in the imported module `config`.
 - WC101 knows modules that git ignores on Windows too, such as a generated `_version.py` (#225).
 - WC102 reads `tox.ini` and `noxfile.py` (#210), more names for conda files such as `environment-dev.yml`, and
   `dependencies: [a, b]` on one line (#208).
