@@ -376,6 +376,7 @@ def test_give_up_markers(text, label):
         "the value is unchanged",
         "# The quick hackathon starts tomorrow",
         "# TBDMS ether protects the alcohol",
+        "# tbd_count = 3",
         "# the network layer is stubbed in tests",
         "# stub out the clock in this test",
         "# the build is production ready",

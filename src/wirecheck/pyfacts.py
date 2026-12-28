@@ -149,8 +149,8 @@ _GIVE_UP_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "TBD",
-        # A word such as TBDMS is a chemical group, not a marker
-        re.compile(r"(?<![A-Za-z])TBD(?![A-Za-z])", re.IGNORECASE),
+        # A word such as TBDMS is a chemical group, and `tbd_count` is code
+        re.compile(r"\bTBD\b", re.IGNORECASE),
     ),
     (
         "stubbed out",
