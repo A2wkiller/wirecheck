@@ -237,7 +237,7 @@ def _scan_comments(
 class _Scope:
     """One Python namespace: which names a load in it can see."""
 
-    __slots__ = ("kind", "parent", "bound", "imported")
+    __slots__ = ("kind", "parent", "bound", "imported", "assigned")
 
     def __init__(self, kind: str, parent: _Scope | None = None) -> None:
         # "module", "class", "function" (also lambda), "comprehension", or "block": the extra
@@ -245,7 +245,8 @@ class _Scope:
         self.kind = kind
         self.parent = parent
         self.bound: set[str] = set()
-        self.imported: set[str] = set()  # the part of `bound` that an import binds
+        self.imported: set[str] = set()  # names that an import binds here
+        self.assigned: set[str] = set()  # names that anything else binds here
 
     def binder(self, name: str) -> _Scope | None:
         """The namespace that a load of `name` from here reads."""
@@ -259,9 +260,11 @@ class _Scope:
         return None
 
     def hides(self, name: str) -> bool:
-        """A parameter, a local variable or a nested function stands in front of the module's own `name`."""
+        """`name` may not be the import or the definition of the module: something else is bound to it."""
         scope = self.binder(name)
-        return scope is not None and scope.kind != "module" and name not in scope.imported
+        if scope is None or name not in scope.imported:
+            return scope is not None and scope.kind != "module"
+        return name in scope.assigned  # `config = config.load()` after `from app import config`
 
 
 class _Collector(ast.NodeVisitor):
@@ -343,8 +346,7 @@ class _Collector(ast.NodeVisitor):
         while scope.kind == "block" and scope.parent is not None:
             scope = scope.parent
         scope.bound.add(name)
-        if imported:
-            scope.imported.add(name)
+        (scope.imported if imported else scope.assigned).add(name)
 
     def _bind(self, name: str, line: int, imported: bool = False) -> None:
         self._scope_bind(name, line, imported)

@@ -431,6 +431,8 @@ def test_wc104_other_handlers_do_not_guard_a_name(repo, handler):
         "def f(config):\n    def inner():\n        config.load(1)\n        return config.debug\n\n    return inner\n",
         "def f():\n    try:\n        return 1\n    except ValueError as config:\n        return config.debug\n",
         "def f(load):\n    return load(1)\n",
+        "config = config.load()\n\n\ndef f():\n    config.load(1)\n    return config.debug\n",
+        "for config in ():\n    print(config.debug)\n",
     ],
 )
 def test_a_local_name_hides_the_import(repo, body):
