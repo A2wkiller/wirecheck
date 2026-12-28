@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import claims, gitdiff
+from . import claims, gitdiff, notebook
 from .checks import CheckContext, build_base_modules, run_checks
 from .checks.existence import merge_conflicts
 from .config import Config, load_config
@@ -71,7 +71,7 @@ def _collect(
             missing = _missing_paths(root, paths, set())
             if missing:
                 raise ValueError("no such path: " + ", ".join(missing))
-        listed = [p for p in list_files(root, cfg) if p.endswith(".py")]
+        listed = [p for p in list_files(root, cfg) if p.endswith(".py") or gitdiff.is_notebook(p)]
         if paths is not None:
             wanted = gitdiff._normalise_paths(root, paths)
             listed = [p for p in listed if gitdiff._selected(p, wanted)]
@@ -83,6 +83,27 @@ def _collect(
         if missing:
             raise ValueError("no such path: " + ", ".join(missing))
     return changes, True
+
+
+def _load_notebooks(root: Path, cfg: Config, changes: ChangeSet) -> dict[str, notebook.Notebook]:
+    """The changed notebooks. Nothing imports a notebook, so the index does not need the others.
+
+    `max_file_bytes` does not apply: a few plots in the outputs exceed it, however short the code is.
+    """
+    out = {}
+    for path in changes.changed_notebooks:
+        if cfg.is_excluded(path):
+            continue
+        text = changes.current_sources.get(path)
+        if text is None:
+            try:
+                text = gitdiff.decode_source((root / path).read_bytes())
+            except OSError:
+                continue
+        loaded = notebook.load(text, path, changes.base_sources.get(path))
+        if loaded is not None:
+            out[path] = loaded
+    return out
 
 
 def _diff_evidence(root: Path, base: str | None, staged: bool) -> claims.Evidence:
@@ -284,12 +305,12 @@ def run_check(
 
     changes = replace(
         changes,
-        added_lines={p: v for p, v in changes.added_lines.items() if p.endswith(".py")},
-        new_files={p for p in changes.new_files if p.endswith(".py")},
+        added_lines={p: v for p, v in changes.added_lines.items() if gitdiff.has_code(p)},
+        new_files={p for p in changes.new_files if gitdiff.has_code(p)},
         deleted_files={p for p in changes.deleted_files if p.endswith(".py")},
-        renamed_from={p: v for p, v in changes.renamed_from.items() if p.endswith(".py")},
-        base_sources={p: v for p, v in changes.base_sources.items() if p.endswith(".py")},
-        current_sources={p: v for p, v in changes.current_sources.items() if p.endswith(".py")},
+        renamed_from={p: v for p, v in changes.renamed_from.items() if gitdiff.has_code(p)},
+        base_sources={p: v for p, v in changes.base_sources.items() if gitdiff.has_code(p)},
+        current_sources={p: v for p, v in changes.current_sources.items() if gitdiff.has_code(p)},
     )
     has_python_changes = bool(changes.added_lines or changes.deleted_files)
     # CLI and hooks don't consume the contract map. No Python diff means no code rules to run.
@@ -313,12 +334,14 @@ def run_check(
             root, index.top_packages, cfg.known_packages, manifest_dirs=index.manifests, staged_tree=tree
         ),
         base_modules=build_base_modules(index, changes),
+        notebooks=_load_notebooks(root, cfg, changes),
         hubs=find_hubs(index, set(changes.new_files)),
         history_loader=_history_loader(root, use_cache) if has_git else None,
         touched=changes.touched if has_git else None,
     )
     contracts.hubs = ctx.hubs
-    findings = run_checks(ctx, rules) if changed or changes.deleted_files else []
+    checked = sorted(changes.added_lines)
+    findings = run_checks(ctx, rules) if checked or changes.deleted_files else []
     findings.extend(conflict_findings)
     findings.sort(key=lambda f: (f.path, f.line, f.rule, f.message))
     verdicts = None
@@ -326,12 +349,12 @@ def run_check(
         verdicts = _check_claims(root, cfg, changes, has_git, findings, report, transcript, rules, report_path)
     index.save_cache()
     stats = dict(index.stats)
-    stats.update({"changed_files": len(changed), "deleted_files": len(changes.deleted_files)})
+    stats.update({"changed_files": len(checked), "deleted_files": len(changes.deleted_files)})
     return CheckResult(
         root=root,
         base=changes.base,
         findings=findings,
-        files_checked=sorted(changed),
+        files_checked=checked,
         duration_s=round(time.perf_counter() - started, 4),
         stats=stats,
         contracts=contracts,
