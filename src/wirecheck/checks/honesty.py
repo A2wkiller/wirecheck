@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 
 from .. import pyfacts
 from ..model import Finding, Module, Severity, Symbol
+from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
 
 _ABSTRACT_DECORATORS = {
@@ -448,7 +449,8 @@ def _workflow_lines(ctx: CheckContext, path: str) -> list[str] | None:
 def _runs_tests(line: str) -> bool:
     from ..claims import _test_command
 
-    return _test_command(_RUN_PREFIX.sub("", line).strip()) is not None
+    found = _test_command(_RUN_PREFIX.sub("", line).strip())
+    return found is not None and found[1]  # "docker rm test-db" only may run tests: stay silent
 
 
 def _step_block(lines: list[str], index: int) -> range:
@@ -489,6 +491,9 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
             if not 1 <= no <= len(lines):
                 continue
             line = lines[no - 1]
+            ignore = _SUPPRESS_RE.search(line)
+            if ignore and _ignored_rules(ignore[1]) & {"*", "WC403"}:
+                continue
             if _MASKING.search(line) and _runs_tests(line):
                 yield finding(
                     "WC403",
