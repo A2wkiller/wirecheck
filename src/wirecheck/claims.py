@@ -834,13 +834,14 @@ def _check_runs(
 # ------------------------------------------------------------------ claims
 @dataclass
 class Claim:
-    kind: str  # tests | docs | file | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
+    kind: str  # tests | docs | file | only_files | symbol | tests_pass | check_pass | compat | no_deps | dependency | cli_option | version
     line: int
     text: str
     verb: str = ""  # add | remove | rename | change
     target: str = ""  # file path, symbol name, doc kind, or ruff | mypy | lint | types
     target2: str = ""  # rename: new name
     count: int | None = None
+    mentioned_paths: tuple[str, ...] = ()
 
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -1152,6 +1153,111 @@ def _check_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
     return out
 
 
+_ONLY_FILE_VERB = r"(?:changed|touched|modified|edited|updated)"
+_ONLY_ACTIVE = re.compile(
+    rf"^(?:(?:I|We|This PR|This change)\s+)?(?:only\s+{_ONLY_FILE_VERB}\b(.*)$|{_ONLY_FILE_VERB}\s+only\b(.*)$)",
+    re.I,
+)
+_ONLY_PASSIVE = re.compile(rf"^\s*only\s+(.+?)\s+(?:was|were|has been|have been|got)\s+{_ONLY_FILE_VERB}\b", re.I)
+_NO_OTHER_FILES = re.compile(
+    rf"^\s*no\s+(?:other\s+)?files?\s+"
+    rf"(?:(?:besides|except|apart from|other than)\s+(.+?)\s+|other\s+than\s+(.+?)\s+)?"
+    rf"(?:was|were|has been|have been|got)\s+{_ONLY_FILE_VERB}\b(.*)$",
+    re.I,
+)
+_ONLY_CONTRAST = re.compile(r"\b(?:not|except|but|without|rather than|instead of)\b", re.I)
+_ONLY_ALONG_WITH = re.compile(r"\b(?:along with|together with|as well as)\b", re.I)
+_ONLY_PART_SCOPE = re.compile(
+    r"\b(?:in|for|during|at|as part of)\s+(?:the\s+|this\s+|that\s+|the\s+first\s+|the\s+last\s+)?"
+    r"(?:first\s+|last\s+|next\s+|initial\s+)?(?:step|commit|phase|stage|part|iteration)\b",
+    re.I,
+)
+
+
+def _iter_paths(obj: str) -> list[tuple[str, int, int]]:
+    """File paths in `obj` with their `(path, start, end)` spans, skipping commands and URLs."""
+    code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(obj)]
+    found: list[tuple[str, int, int]] = []
+    for pm in _PATH.finditer(obj):
+        p = pm.group(1)
+        span = next((s for s in code_spans if s[0] <= pm.start() < s[1]), None)
+        if span and " " in span[2]:
+            continue  # a file named inside a command (`tool compare urls.txt`) is an argument
+        pos = pm.start()
+        if span and pos > 0 and unicodedata.category(obj[pos - 1]).startswith("M") and _PATH_END.search(span[2]):
+            # issue #137: \w stops at vowel signs in scripts like Devanagari, so inside
+            # backticks take the whole text as the path.
+            p, pos = span[2], span[0]
+        if p.lower() in _NOT_PATHS or "://" in obj[max(0, pos - 8) : pos + 1]:
+            continue
+        found.append((p, pos, pm.end()))
+    return found
+
+
+def _cut_object(rest: str) -> str:
+    """Slice `rest` before stop words, parenthetical asides, or negative contrasts."""
+    masked = _ONLY_ALONG_WITH.sub(lambda m: "x" * len(m.group(0)), _CODE.sub(lambda m: "x" * len(m.group(0)), rest))
+    cuts = [len(rest)]
+    if stop := _STOP_WORDS.search(masked):
+        cuts.append(stop.start())
+    if (paren := masked.find("(")) >= 0:
+        cuts.append(paren)
+    if contrast := _ONLY_CONTRAST.search(masked):
+        cuts.append(contrast.start())
+    return rest[: min(cuts)]
+
+
+def _only_files_claims_in(no: int, st: str, *, negation: bool) -> list[Claim]:
+    """Claims that only the named file(s) were changed."""
+    if st.rstrip().endswith("?"):
+        return []
+    masked_st = _CODE.sub(lambda m: "x" * len(m.group(0)), st)
+    if _NOT_DONE_YET.search(masked_st) or _ONLY_PART_SCOPE.search(masked_st):
+        return []
+
+    def _has_negation(text: str) -> bool:
+        return bool(negation and (_NEGATION.search(text) or re.search(r"n't\b|\b(?:never|neither|nor)\b", text, re.I)))
+
+    span_text = ""
+    if m := _NO_OTHER_FILES.search(st):
+        before = st[: m.start()]
+        if _has_negation(before) or _has_negation(st[m.start() : m.end()].replace(m.group(0).split()[0], "", 1)):
+            return []
+        inline = m.group(1) or m.group(2)
+        if inline:
+            span_text = inline
+        else:
+            after = m.group(3) or ""
+            if am := re.match(r"^\s*(?:besides|except|apart from|other than)\s+(.+)$", after, re.I):
+                span_text = am.group(1)
+    elif m := _ONLY_ACTIVE.search(st):
+        before = st[: m.start()]
+        if _has_negation(before):
+            return []
+        span_text = m.group(1) if m.group(1) is not None else m.group(2)
+    elif m := _ONLY_PASSIVE.search(st):
+        before = st[: m.start()]
+        after = st[m.end() :]
+        if _has_negation(before) or _has_negation(_first_clause(after)):
+            return []
+        span_text = m.group(1)
+    else:
+        return []
+
+    # Reject modals/plans anywhere in the clause containing the verb (e.g., "Only a.py should be changed").
+    if negation and re.search(
+        r"\b(?:should|could|would|will|might|may|must|need(?:s|ed)?\s+to|todo|plan(?:ned|ning)?)\b",
+        masked_st,
+        re.I,
+    ):
+        return []
+    paths = [p for p, _, _ in _iter_paths(_cut_object(span_text))]
+    if not paths:
+        return []
+    deduped = list(dict.fromkeys(paths))
+    return [Claim("only_files", no, st, verb="only", target=", ".join(deduped))]
+
+
 def _dep_verb(word: str) -> str:
     low = word.lower()
     if low.startswith("pin"):
@@ -1192,6 +1298,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
     """Checkable claims about done work. `negation`/`templates` exist for ablations only."""
     claims: list[Claim] = []
     seen: set[tuple] = set()
+    mentioned_paths = tuple(dict.fromkeys(p for p, _, _ in _iter_paths(message)))
 
     def add(c: Claim) -> None:
         key = (c.kind, c.verb, c.target, c.target2)
@@ -1217,6 +1324,9 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(version_claim)
         for check_claim in _check_claims_in(no, st, negation=negation):
             add(check_claim)
+        for only_claim in _only_files_claims_in(no, st, negation=negation):
+            only_claim.mentioned_paths = mentioned_paths
+            add(only_claim)
         if _NO_DEPS.search(st) and not _NOT_NO_DEPS.search(st):
             add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
@@ -1277,24 +1387,12 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
         paren = masked.find("(")
         cut = min(stop.start() if stop else len(rest), paren if paren >= 0 else len(rest))
         obj = rest[:cut]  # a path in parentheses is an aside, not the object of the verb
-        code_spans = [(m.start(), m.end(), m.group(1)) for m in _CODE.finditer(obj)]
-        for pm in _PATH.finditer(obj):
-            p = pm.group(1)
-            span = next((s for s in code_spans if s[0] <= pm.start() < s[1]), None)
-            if span and " " in span[2]:
-                continue  # a file named inside a command (`tool compare urls.txt`) is an argument
-            pos = pm.start()
-            if span and pos > 0 and unicodedata.category(obj[pos - 1]).startswith("M") and _PATH_END.search(span[2]):
-                # issue #137: \w stops at vowel signs in scripts like Devanagari, so inside
-                # backticks take the whole text as the path.
-                p, pos = span[2], span[0]
-            if p.lower() in _NOT_PATHS or "://" in obj[max(0, pos - 8) : pos + 1]:
-                continue
+        for p, pos, end in _iter_paths(obj):
             if re.search(r"\b(support|compatib\w*|handling|parsing|reading|loading)\b", obj[:pos], re.IGNORECASE):
                 continue  # "Added support for pyproject.toml" is about a file format, not a file in the diff
             if verb == "remove" and re.match(
                 r"`?(?:'s\b|\s+(?!(?:and|or|as|since|entirely|completely|file|module|script)\b)\w)",
-                obj[pm.end() :],
+                obj[end:],
             ):
                 continue  # "Removed `x.py` debug print" is about something in the file
             add(Claim("file", no, st, verb=verb, target=p))
@@ -1421,6 +1519,15 @@ _DEP_PATH = re.compile(
     r"mix\.lock|pubspec\.lock|"
     r"package\.json|Cargo\.toml|go\.mod|Gemfile|composer\.json|mix\.exs|pubspec\.yaml|"
     r"pom\.xml|build\.gradle(?:\.kts)?|[^/]*\.csproj"
+    r")$",
+    re.IGNORECASE,
+)
+_LOCK_FILE = re.compile(
+    r"(?:^|/)(?:"
+    r"(?:uv|poetry|pdm|Pipfile|Cargo|Gemfile|composer|mix|pubspec|bun|flake)\.lock|"
+    r"bun\.lockb|"
+    r"yarn\.lock|pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|go\.sum|"
+    r"requirements[^/]*\.lock"
     r")$",
     re.IGNORECASE,
 )
@@ -1943,6 +2050,32 @@ def verify(claim: Claim, ev: Evidence) -> Verdict:
         if ev.truncated:
             return Verdict(claim, "unknown", "some patches are missing")
         return Verdict(claim, "unbacked", f"`{claim.target}` is not part of the change")
+    if claim.kind == "only_files":
+        claimed = [p.strip() for p in claim.target.split(",") if p.strip()]
+        if not files:
+            if ev.truncated:
+                return Verdict(claim, "unknown", "some patches are missing")
+            return Verdict(claim, "unbacked", "no files were changed")
+        unclaimed = [
+            f
+            for f in files
+            if not any(_path_matches(c, f.path) or (f.old_path and _path_matches(c, f.old_path)) for c in claimed)
+        ]
+        other = [f.path for f in unclaimed if not _LOCK_FILE.search(f.path)]
+        if any(
+            _path_matches(p, f.path) or (f.old_path and _path_matches(p, f.old_path))
+            for f in unclaimed
+            for p in claim.mentioned_paths
+        ):
+            return Verdict(claim, "unknown", "the report also names another changed file")
+        if other:
+            shown = ", ".join(f"`{p}`" for p in sorted(set(other))[:3])
+            return Verdict(claim, "contradicted", f"the change also touches {shown}")
+        if unclaimed:
+            return Verdict(claim, "unknown", f"the only other changed file is a lock file (`{unclaimed[0].path}`)")
+        if ev.truncated:
+            return Verdict(claim, "unknown", "some patches are missing")
+        return Verdict(claim, "backed", ", ".join(f"`{f.path}`" for f in files[:3]))
     if claim.kind == "cli_option":
         pattern = re.compile(rf"(?<![\w-]){re.escape(claim.target)}(?![\w-])")
         for file in files:
@@ -2037,6 +2170,7 @@ _LABEL = {
     "tests": "tests were added",
     "docs": "documentation was updated",
     "file": "a file was changed",
+    "only_files": "only named files were changed",
     "symbol": "a symbol was changed",
     "tests_pass": "tests pass",
     "check_pass": "a linter or type checker passes",
@@ -2060,6 +2194,11 @@ def _claim_subject(claim: Claim) -> str:
     if claim.kind == "file":
         target = claim.target.lower().removeprefix("./").lstrip("/")
         return f"file:remove:{target}" if claim.verb == "remove" else f"file:{target}"
+    if claim.kind == "only_files":
+        targets = ",".join(
+            sorted(p.strip().lower().removeprefix("./").lstrip("/") for p in claim.target.split(",") if p.strip())
+        )
+        return f"only_files:{targets}"
     if claim.kind == "symbol":
         if claim.verb == "rename":
             return f"symbol:rename:{claim.target}->{claim.target2}"
