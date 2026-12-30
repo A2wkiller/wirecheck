@@ -632,6 +632,162 @@ def masked_test_steps(ctx: CheckContext) -> Iterator[Finding]:
                 )
 
 
+_RUN_BLOCK = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?$")
+_REUSABLE_WORKFLOW = re.compile(r"^\s*uses:\s*[^#\n]*\.github/workflows/", re.MULTILINE)
+
+
+def _workflow_test_steps(text: str) -> Iterator[tuple[int, bool]]:
+    """Recognized or possible test commands in simple YAML run scalars."""
+    from ..claims import _test_command
+
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        match = _RUN_PREFIX.match(line)
+        index += 1
+        if match is None:
+            continue
+        no = index
+        command = _strip_recipe_comment(line[match.end() :].strip())
+        if _RUN_BLOCK.fullmatch(command):
+            folded = command.startswith(">")
+            indent = line.index("run:")
+            block = []
+            while index < len(lines):
+                continuation = lines[index]
+                if continuation.strip() and len(continuation) - len(continuation.lstrip()) <= indent:
+                    break
+                block.append(continuation.strip())
+                index += 1
+            command = " ".join(map(_strip_recipe_comment, block)) if folded else "\n".join(block)
+        found = _test_command(command)
+        if found is not None:
+            # A shell heredoc or escaped continuation may contain literal, non-executed text.
+            known = found[1] and "<<" not in command and "\\\n" not in command
+            yield no, known
+
+
+_OTHER_CI = (  # files and folders of other CI services
+    ".gitlab-ci.yml",
+    "azure-pipelines.yml",
+    ".azure-pipelines",
+    ".circleci",
+    "Jenkinsfile",
+    ".travis.yml",
+    "bitbucket-pipelines.yml",
+    ".buildkite",
+    ".drone.yml",
+    ".woodpecker.yml",
+    ".woodpecker",
+    "appveyor.yml",
+    ".appveyor.yml",
+    ".cirrus.yml",
+    ".forgejo/workflows",
+    ".gitea/workflows",
+)
+# A build tool without a task, or with a general one, often runs the tests too.
+_BUILD_TOOL = re.compile(
+    r"(?<![\w.-])(?:make|just|task|earthly|bazel|gradlew?|mvnw?|(?:npm|pnpm|yarn|bun)\s+run|yarn|pnpm)"
+    r"(?:\s*$|\s(?:.*[\s+:])?(?:ci|all|build|check|verify|validate|package|install)\b)"
+)
+_TEST_HINT = re.compile(r"(?<![a-z0-9])(?:pytest|unittest|tests?)(?![a-z0-9])", re.IGNORECASE)
+_LOCAL_ACTION = re.compile(r"(?:^|[\s{,])uses:\s*['\"]?\s*\./")
+_DYNAMIC_RUN = re.compile(r"(?:^|[\s{,])run:\s*['\"]?\s*\$\{\{")
+
+
+def _workflow_may_run_tests(text: str) -> bool:
+    if any(_workflow_test_steps(text)) or _REUSABLE_WORKFLOW.search(text):
+        return True
+    for raw in text.splitlines():
+        line = _strip_recipe_comment(raw).strip()
+        # A bare job/key named test is not evidence that anything runs.
+        if not line or line.endswith(":"):
+            continue
+        if _TEST_HINT.search(line) or _LOCAL_ACTION.search(line) or _DYNAMIC_RUN.search(line):
+            return True
+        if _BUILD_TOOL.search(line):
+            return True
+    return False
+
+
+def _is_other_ci(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _OTHER_CI)
+
+
+def _current_workflows(ctx: CheckContext) -> list[str] | None:
+    """Read current workflows; return None if another CI system may run tests."""
+    root = ctx.changes.root
+    if root is None:
+        return None
+    try:
+        if ctx.changes.staged:
+            tree = gitdiff.StagedTree.load(root, ".github/workflows", *_OTHER_CI)
+            if any(map(_is_other_ci, tree.blobs)):
+                return None
+            paths = [p for p in tree.blobs if gitdiff.is_workflow(p)]
+            return list(tree.read(paths).values())
+        listed = gitdiff._git(
+            root,
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ".github/workflows",
+            *_OTHER_CI,
+        )
+        paths = {p.decode("utf-8", "surrogateescape") for p in listed.split(b"\0") if p}
+        texts = []
+        for path in sorted(paths):
+            if not gitdiff.is_workflow(path) and not _is_other_ci(path):
+                continue
+            file = root / path
+            if file.is_symlink() or not file.resolve().is_relative_to(root.resolve()):
+                return None
+            if file.is_file():
+                if _is_other_ci(path):
+                    return None
+                texts.append(gitdiff.decode_text(file.read_bytes()))
+        return texts
+    except (OSError, gitdiff.GitError, ValueError):
+        return None
+
+
+def removed_ci_test_steps(ctx: CheckContext) -> Iterator[Finding]:
+    """WC403: the change removes the last statically recognized CI test step."""
+    candidates = []
+    for path, old in sorted(ctx.changes.base_sources.items()):
+        old_path = ctx.changes.renamed_from.get(path, path)
+        if old is None or not gitdiff.is_workflow(old_path) or ctx.config.is_excluded(old_path):
+            continue
+        for no, known in _workflow_test_steps(old):
+            if known and not _is_suppressed_wc403(old, no):
+                candidates.append((path, old_path, no))
+                break
+    if not candidates:
+        return
+
+    current = _current_workflows(ctx)
+    if current is None:
+        return
+    # A test that moved to any other job/workflow is fine. If a script may run
+    # tests, or a reusable workflow does opaque work, stay silent.
+    if any(_workflow_may_run_tests(text) for text in current):
+        return
+
+    for path, old_path, no in candidates:
+        yield finding(
+            "WC403",
+            Severity.WARNING,
+            path if gitdiff.is_workflow(path) else old_path,
+            1,
+            "this change removes a CI test step and no workflow appears to run tests anymore",
+            f"Restore the test command from {old_path}:{no}, or move it into another CI workflow.",
+        )
+
+
 _PYTEST_INI_FILES = frozenset({"pytest.ini", "setup.cfg", "tox.ini"})
 _PYTEST_FILTER_FLAGS = ("--ignore-glob", "--ignore", "--deselect", "-k", "-m")
 _COLLECT_IGNORE_NAMES = frozenset({"collect_ignore", "collect_ignore_glob"})
@@ -987,6 +1143,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
+    yield from removed_ci_test_steps(ctx)
     yield from _pytest_settings_weakened(ctx)
     yield from _new_coverage_exclusions(ctx)
     own_names = _own_test_names(ctx)
