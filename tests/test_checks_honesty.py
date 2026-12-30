@@ -628,6 +628,129 @@ def test_wc402_shadowed_breakpoint_and_custom_set_trace_stay_silent(repo):
 
 
 # WC403 ------------------------------------------------------------------------------
+def test_wc403_new_no_cover_is_info(repo):
+    repo.write(_pay("def refund(order):  # pragma: no cover\n    ...\n"))
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert hit.severity.value == "info"
+    assert hit.path == "app/pay.py"
+    assert hit.line == 5
+    assert "# pragma: no cover" in hit.message
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'if __name__ == "__main__":  # pragma: no cover\n    charge(1)',
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:  # pragma: no cover\n    import decimal",
+        "import typing as t\nif t.TYPE_CHECKING:  # pragma: no cover\n    import decimal",
+        "def refund(order):\n    raise NotImplementedError('refund')  # pragma: no cover",
+        """
+        from abc import abstractmethod
+
+        class Gateway:
+            @abstractmethod
+            def refund(self, order):  # pragma: no cover
+                ...
+        """,
+        """
+        from typing import overload
+
+        @overload
+        def refund(order: int) -> int:  # pragma: no cover
+            ...
+
+        def refund(order):
+            return order
+        """,
+        """
+        from typing_extensions import Protocol as Interface
+
+        class Gateway(Interface):
+            async def refund(self, order):  # pragma: no cover
+                ...
+        """,
+        'note = "# pragma: no cover"',
+        "charge(1)  # pragma: no branch",
+    ],
+)
+def test_wc403_no_cover_near_misses(repo, source):
+    repo.write(_pay(source))
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_pragma_added_to_existing_line(repo):
+    repo.write({"app/pay.py": "def charge(amount):\n    return amount * 100  # pragma: no cover\n"})
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert hit.line == 2
+    assert hit.severity.value == "info"
+
+
+def test_wc403_no_cover_on_non_main_branch(repo):
+    repo.write(_pay('if __name__ != "__main__":  # pragma: no cover\n    charge(1)'))
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert hit.severity.value == "info"
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "def refund(order, key):  # pragma: no cover",
+        "def refund(order):  # pragma: no cover - external gateway",
+    ],
+)
+def test_wc403_edited_no_cover_is_silent(repo, definition):
+    repo.write(_pay("def refund(order):  # pragma: no cover\n    return order.total\n")).commit()
+    repo.write(_pay(f"{definition}\n    return order.total\n"))
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_edited_pragma_and_new_pragma_in_same_file(repo):
+    original = "def refund(order):  # pragma: no cover\n    return order.total\n"
+    repo.write(_pay(original)).commit()
+    changed = "def cancel(order):  # pragma: no cover\n    return order.cancel()\n\n"
+    repo.write(_pay(changed + original.replace("refund(order)", "refund(order, key)")))
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert hit.line == 5
+
+
+def test_wc403_new_pragma_in_protocol_implementation(repo):
+    repo.write(
+        _pay("""
+        import typing
+
+        class Gateway(typing.Protocol):
+            def refund(self, order):  # pragma: no cover
+                return order.total
+        """)
+    )
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert hit.severity.value == "info"
+
+
+def test_wc403_moved_no_cover_is_silent(repo):
+    excluded = "def refund(order):  # pragma: no cover\n    return order.total\n"
+    repo.write(_pay(excluded)).commit()
+    repo.write({"app/pay.py": BASE["app/pay.py"], "app/refund.py": excluded})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_edited_no_cover_in_renamed_file_is_silent(repo):
+    original = "def refund(order):  # pragma: no cover\n    amount = order.total\n    return amount\n"
+    repo.write(_pay(original)).commit()
+    repo.git("mv", "app/pay.py", "app/refund.py")
+    changed = original.replace("refund(order)", "refund(order, key)")
+    repo.write({"app/refund.py": _pay(changed)["app/pay.py"]})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_copied_no_cover_is_new(repo):
+    excluded = "def refund(order):  # pragma: no cover\n    return order.total\n"
+    repo.write(_pay(excluded)).commit()
+    repo.write({"app/refund.py": excluded})
+    (hit,) = findings_for(repo.check(), "WC403")
+    assert hit.path == "app/refund.py"
+
+
 @pytest.mark.parametrize("exc", ["unittest.SkipTest('later')", "SkipTest('later')", "unittest.SkipTest", "SkipTest"])
 def test_wc403_raised_skip_added(repo, exc):
     text = "import unittest\nfrom unittest import SkipTest\n" + dedent(BASE["tests/test_pay.py"])

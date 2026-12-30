@@ -6,12 +6,12 @@ import ast
 import re
 import shlex
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator
 from pathlib import PurePosixPath
 
 from .. import gitdiff, pyfacts
-from ..model import Finding, Module, Severity, Symbol
+from ..model import Finding, Marker, Module, Severity, Symbol
 from ..pyparse import _SUPPRESS_RE, _ignored_rules
 from . import CheckContext, finding, location
 
@@ -908,9 +908,79 @@ def _pytest_settings_weakened(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+_COVERAGE_MARKERS = {"no-cover", "no-cover-allowed"}
+
+
+def _coverage_markers(m: Module) -> Iterator[tuple[Marker, tuple[str, str]]]:
+    for marker in m.markers:
+        if marker.kind in _COVERAGE_MARKERS:
+            owner = next(
+                (
+                    s.qualname
+                    for s in m.symbols.values()
+                    if s.kind in {"function", "method"} and s.line <= marker.line <= s.end_line
+                ),
+                "",
+            )
+            yield marker, (owner, marker.kind)
+
+
+def _new_coverage_exclusions(ctx: CheckContext) -> Iterator[Finding]:
+    """Match unchanged pragmas, edits within the same scope, and lines that moved."""
+    before = {
+        path: Counter((scope, marker.text) for marker, scope in _coverage_markers(base))
+        for path, base in ctx.base_modules.items()
+        if base is not None
+    }
+    moved: Counter[str] = Counter()
+    unmatched: list[tuple[Module, Marker]] = []
+    for m in ctx.changed_modules():
+        remaining = before.pop(m.path, Counter())
+        added = []
+        for marker, scope in _coverage_markers(m):
+            if ctx.is_new_line(m, marker.line):
+                added.append((marker, scope))
+            else:
+                remaining[scope, marker.text] -= 1
+
+        edited = []
+        for marker, scope in added:
+            key = (scope, marker.text)
+            if remaining[key] > 0:
+                remaining[key] -= 1
+            else:
+                edited.append((marker, scope))
+
+        # Match changed lines by count within their function, or at module scope.
+        removed = defaultdict(list)
+        for scope, text in remaining.elements():
+            removed[scope].append(text)
+        for marker, scope in edited:
+            if removed[scope]:
+                removed[scope].pop()
+            else:
+                unmatched.append((m, marker))
+        moved.update(text for lines in removed.values() for text in lines)
+
+    # Deleted files can also be the source of an unchanged line that moved.
+    moved.update(text for marks in before.values() for _, text in marks.elements())
+    for m, marker in unmatched:
+        if moved[marker.text] > 0:
+            moved[marker.text] -= 1
+        elif marker.kind == "no-cover":
+            yield finding(
+                "WC403",
+                Severity.INFO,
+                m,
+                marker.line,
+                "new `# pragma: no cover` excludes code from coverage",
+                "Remove the pragma and add a test that exercises the excluded code.",
+            )
+
+
 def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     """WC403: deleted tests, new skips, removed assertions, monkeypatched self-calls, new tests without assertions,
-    tests that a later test with the same name replaces.
+    tests that a later test with the same name replaces, and new coverage exclusions.
 
     Tests that move to another file (same name, new location) are not deletions, and
     deletions that come with removed production code are reported as information only.
@@ -918,6 +988,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
     yield from _unchecked_new_tests(ctx)
     yield from masked_test_steps(ctx)
     yield from _pytest_settings_weakened(ctx)
+    yield from _new_coverage_exclusions(ctx)
     own_names = _own_test_names(ctx)
     moved = _new_test_names(ctx, own_names)
     source_removed = _source_removed(ctx)
