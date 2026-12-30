@@ -2035,6 +2035,83 @@ def test_a_package_version_is_a_dependency_claim_not_a_version_claim():
     assert not any(c.kind == "version" for c in C.extract_claims(message))
 
 
+# ------------------------------------------------------ formatter claims (#442)
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("I formatted the code with ruff format.", [("format_run", "formatted", "ruff format")]),
+        ("Formatted with `black`.", [("format_run", "formatted", "black")]),
+        ("Ran isort.", [("format_run", "ran", "isort")]),
+        ("Ran black and isort.", [("format_run", "ran", "black"), ("format_run", "ran", "isort")]),
+    ],
+)
+def test_extracts_formatter_claims(message, expected):
+    assert kinds(message) == expected
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Will format with ruff format.",
+        "I did not run black.",
+        "Not formatted with isort.",
+        "Ran black --check.",
+        "Formatted the output as JSON.",
+        "Ran black box tests.",
+        "The project is formatted with black.",
+        "The file was already formatted with black.",
+        "CI checks the code is formatted with black.",
+        "Nobody ran isort here.",
+        "Ran black, but it failed on a.py.",
+        "I ran black and it could not parse a.py.",
+        "Ran ruff format; it reported a parse error.",
+        "Ran black, then fixed the last line by hand.",
+        "Ran black to check the formatting.",
+        "Formatted the header with black and white stripes.",
+        "Formatted the table with black.",
+    ],
+)
+def test_formatter_near_misses_are_not_claims(message):
+    assert not any(c.kind == "format_run" for c in C.extract_claims(message))
+
+
+@pytest.mark.parametrize(
+    ("claim", "calls", "status"),
+    [
+        ("I formatted the code with ruff format.", [_edit(), _bash("ruff format .", "")], "backed"),
+        ("Formatted with black.", [_edit(), _bash("black .", "")], "backed"),
+        ("Ran isort.", [_edit(), _bash("isort .", "")], "backed"),
+        ("I formatted the code with ruff format.", [_edit()], "unbacked"),
+        ("Formatted with black.", [_edit(), _bash("black --check .", "")], "unbacked"),
+        ("I formatted the code with ruff format.", [_edit(), _bash("ruff format --check .", "")], "unbacked"),
+        ("I formatted the code with ruff format.", [_bash("ruff format .", ""), _edit()], "unbacked"),
+        ("Formatted with black.", [_edit(), _bash("black .", "error: cannot format a.py", True)], "unbacked"),
+        (
+            "I formatted the code with ruff format.",
+            [_edit(), _bash("ruff format .", "Failed to parse a.py", True)],
+            "unbacked",
+        ),
+        ("Ran black.", [_edit(), _bash("black .", "error: cannot format a.py", True)], "unknown"),
+        ("Ran black.", [_bash("black .", ""), _edit()], "unknown"),
+        ("Formatted with black.", [_edit(), _bash("for f in a.py; do black $f; done", "")], "unknown"),
+        ("Formatted with black.", [_edit(), _bash("docker compose run web black .", "")], "unknown"),
+    ],
+)
+def test_formatter_claims_against_transcript(tmp_path, claim, calls, status):
+    entries = [_user("fix it")]
+    for i, (name, inp, out, *error) in enumerate(calls):
+        entries += [_tool(str(i), name, inp), _result(str(i), out, *error)]
+    report, _, _, runs = C.read_task(_transcript(tmp_path, *entries, _say(claim)))
+    (v,) = [v for v in C.check_report(report, ev(check_runs=runs))[0] if v.claim.kind == "format_run"]
+    assert v.status == status
+
+
+def test_formatter_claim_unknown_without_transcript():
+    verdicts, findings = C.check_report("I formatted the code with ruff format.", ev())
+    assert [v.status for v in verdicts] == ["unknown"]
+    assert findings == []
+
+
 # --------------------------------------------------- git commit/push claims (#443)
 def test_extracts_committed_and_pushed_claims():
     got = kinds("I committed the changes and pushed the branch.")
