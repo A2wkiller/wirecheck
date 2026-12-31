@@ -2462,3 +2462,235 @@ def test_wc201_flask_routes_of_another_app_class_stay_silent(repo, app):
         {"app/web.py": f"from flask import Flask\n{app}\n\n@app.get('/u/<int:uid>')\ndef user(path):\n    return 'x'\n"}
     )
     assert not findings_for(repo.check(), "WC201")
+
+
+# WC201: wrong key in a TypedDict ----------------------------------------------------
+TYPED_DICT_MODELS = """
+    from typing import TypedDict
+
+    from external import ExternalBase
+
+
+    class BaseMovie(TypedDict):
+        title: str
+
+
+    class Movie(BaseMovie):
+        year: int
+
+
+    class ExternalMovie(BaseMovie, ExternalBase):
+        rating: int
+"""
+
+
+def test_wc201_typed_dict_wrong_key_in_literal_and_subscript(tmp_path):
+    code = """
+        from typing import TypedDict
+
+
+        class Movie(TypedDict):
+            title: str
+
+
+        movie: Movie = {"titel": "Up"}
+        movie["titel"]
+    """
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
+    found = findings_for(repo.check(), "WC201")
+    assert [(f.line, f.message) for f in found] == [
+        (8, "`Movie` has no key `titel`"),
+        (9, "`Movie` has no key `titel`"),
+    ]
+    assert all("`title`" in f.hint for f in found)
+
+
+def test_wc201_typed_dict_subclass_reports_missing_key(tmp_path):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": TYPED_DICT_MODELS}).commit()
+    repo.write(
+        {
+            "app/use.py": """
+                from app.models import Movie
+
+                m: Movie = {"titel": "Up", "year": 2009}
+                m["titel"]
+            """
+        }
+    )
+    found = findings_for(repo.check(), "WC201")
+    assert [(f.line, f.message) for f in found] == [
+        (3, "`Movie` has no key `titel`"),
+        (4, "`Movie` has no key `titel`"),
+    ]
+    assert all("Did you mean `title`?" in f.hint for f in found)
+
+
+def test_wc201_typed_dict_unpack_still_checks_other_keys_and_typing_alias(tmp_path):
+    code = """
+        import typing
+
+
+        class Movie(typing.TypedDict):
+            title: str
+
+
+        def f(extra):
+            m: Movie = {
+                **extra,
+                "titel": "Up",
+            }
+            return m
+    """
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert (f.line, f.message) == (11, "`Movie` has no key `titel`")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'm: Movie = {"title": "Up", "year": 2009}\n',
+        'm: Movie = {"title": "Up", "year": 2009}\nm["title"]\nm["year"]\n',
+        'def f(m: Movie):\n    return m.get("x")\n',
+        "def f(m: Movie, key: str):\n    return m[key]\n",
+        'def f(key: str):\n    m: Movie = {key: "Up"}\n    return m\n',
+        'def f(extra):\n    m: Movie = {"title": "Up", **extra}\n    return m\n',
+        'def f():\n    m: Movie = {"title": "Up"}\n    return m\n\ndef g():\n    return m["titel"]\n',
+        'class C:\n    m: Movie = {"title": "Up"}\n\n    def method(self):\n        return m["titel"]\n',
+        'def f(other):\n    m: Movie = {"title": "Up"}\n    m = other\n    return m["titel"]\n',
+        'def f(m: ExternalMovie):\n    return m["unknown"]\n',
+        'm: ExternalMovie = {"unknown": 1}\n',
+        'def f(movie: Movie):\n    class C:\n        other = 1\n    return movie["title"]\n',
+    ],
+    ids=[
+        "valid-literal",
+        "valid-subscript-and-inherited-key",
+        "dict-get",
+        "dynamic-subscript-key",
+        "dynamic-literal-key",
+        "dict-unpack",
+        "scope-does-not-leak-to-sibling-func",
+        "class-scope-does-not-leak-to-method",
+        "reassigned-variable-subscript",
+        "external-base-subscript",
+        "external-base-literal",
+        "valid-param-subscript",
+    ],
+)
+def test_wc201_typed_dict_near_misses_stay_silent(tmp_path, body):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": TYPED_DICT_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import ExternalMovie, Movie\n\n{body}"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'def f(m: Movie):\n    if "x" in m:\n        return m["x"]\n',
+        'def f(m: Movie):\n    if "x" not in m:\n        return None\n    return m["x"]\n',
+        'def f(m: Movie):\n    if "x" in m.keys():\n        return m["x"]\n',
+        'def f(m: Movie):\n    if "x" not in m.keys():\n        return None\n    return m["x"]\n',
+        'def f(m: Movie):\n    if m.get("x"):\n        return m["x"]\n',
+        'def f(m: Movie):\n    m.update({"x": 1})\n    return m["x"]\n',
+        'def f(m: Movie):\n    return m["x"] if "x" in m else None\n',
+        'def f(m: Movie):\n    try:\n        return m["x"]\n    except KeyError:\n        return None\n',
+        'import contextlib\n\ndef f(m: Movie):\n    with contextlib.suppress(KeyError):\n        return m["x"]\n',
+        'import pytest\n\ndef f(m: Movie):\n    with pytest.raises(KeyError):\n        return m["x"]\n',
+        'def f(m: Movie):\n    return m["x"]  # type: ignore[typeddict-item]\n',
+        'def f(m: Movie, data):\n    match data:\n        case {"a": m}:\n            return m["x"]\n',
+        'm: Movie = {"title": "Up", "year": 2009}\n\ndef reset():\n    global m\n    m = {}\n\nm["x"]\n',
+    ],
+    ids=[
+        "in-check",
+        "not-in-early-return",
+        "in-keys-check",
+        "not-in-keys-early-return",
+        "get-check",
+        "update-dict",
+        "ternary-in-check",
+        "try-except-keyerror",
+        "contextlib-suppress-keyerror",
+        "pytest-raises-keyerror",
+        "type-ignore-typeddict-item",
+        "match-case-rebind",
+        "global-rebind",
+    ],
+)
+def test_wc201_typed_dict_review_silencing_rules(tmp_path, body):
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/models.py": TYPED_DICT_MODELS}).commit()
+    repo.write({"app/use.py": f"from app.models import Movie\n\n{body}"})
+    assert not findings_for(repo.check(), "WC201")
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "from typing import TypedDict\n\nclass Movie(TypedDict, extra_items=int):\n    title: str\n",
+        "from typing import TypedDict\n\nclass Movie(TypedDict, closed=False):\n    title: str\n",
+        "import sys\nfrom typing import TypedDict\n\nclass Movie(TypedDict):\n    title: str\n    if sys.version_info > (3, 12):\n        extra: str\n",
+        "import sys\nfrom typing import TypedDict\n\nif sys.version_info > (3, 12):\n    class Movie(TypedDict):\n        title: str\nelse:\n    class Movie(TypedDict):\n        title: str\n        extra: str\n",
+        "class TypedDict:\n    pass\n\nclass Movie(TypedDict):\n    title: str\n",
+    ],
+    ids=[
+        "extra-items-keyword",
+        "closed-false-keyword",
+        "conditional-field-in-body",
+        "duplicate-if-else-class",
+        "local-class-named-typeddict",
+    ],
+)
+def test_wc201_typed_dict_open_or_ambiguous_classes_stay_silent(tmp_path, definition):
+    repo = Repo(tmp_path).write(
+        {"app/__init__.py": "", "app/movies.py": f'{definition}\nm: Movie = {{"x": 1}}\nm["x"]\n'}
+    )
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_typed_dict_unrelated_in_check_and_docstring_pass_still_report(tmp_path):
+    code = '''
+        from typing import TypedDict
+
+
+        class Movie(TypedDict):
+            """A movie record."""
+
+            title: str
+            pass
+
+
+        def f(m: Movie, other: dict):
+            if "title" in m and "x" in other:
+                return m["titel"], m["x"]
+    '''
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
+    found = findings_for(repo.check(), "WC201")
+    assert [(f.line, f.message) for f in found] == [
+        (13, "`Movie` has no key `titel`"),
+        (13, "`Movie` has no key `x`"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        'm.get("title")',
+        'm.update({"title": "Up"})',
+    ],
+    ids=["get-other-key", "update-other-key"],
+)
+def test_wc201_typed_dict_unrelated_get_or_update_still_reports(tmp_path, guard):
+    code = f"""
+        from typing import TypedDict
+
+
+        class Movie(TypedDict):
+            title: str
+
+
+        def f(m: Movie):
+            {guard}
+            return m["titel"]
+    """
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/movies.py": code})
+    (f,) = findings_for(repo.check(), "WC201")
+    assert (f.line, f.message) == (10, "`Movie` has no key `titel`")
