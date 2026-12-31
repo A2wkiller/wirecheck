@@ -1710,3 +1710,80 @@ def test_wc102_allows_dependency_also_in_dynamic_setuptools_dependencies(tmp_pat
     repo.write({"app/pay.py": "import flask\n"})
 
     assert not findings_for(repo.check(), "WC102")
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "git+https://github.com/acme/paylib.git",
+        "git+https://github.com/acme/paylib@v1.2",
+        "git+ssh://git@github.com/acme/paylib.git",
+        "https://github.com/acme/paylib/archive/main.zip",
+        "git+https://github.com/acme/paylib.git@feature/test",
+        "git+https://github.com/acme/paylib.git#subdirectory=src",
+    ],
+)
+def test_requirements_infers_git_repository_name(tmp_path, requirement):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert declared_distributions(tmp_path) == {"paylib"}
+
+
+@pytest.mark.parametrize(
+    ("requirement", "expected"),
+    [
+        ("git+https://github.com/acme/paylib.git#egg=otherlib", {"otherlib"}),
+        ("otherlib @ git+https://github.com/acme/paylib.git", {"otherlib"}),
+        ("git+https://github.com/acme/Pay_Lib.git", {"pay-lib"}),
+        ("--index-url https://example.org/simple", set()),
+        ("https://example.org/", set()),
+        ("requests>=2.0", {"requests"}),
+    ],
+)
+def test_requirements_git_name_precedence(tmp_path, requirement, expected):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert declared_distributions(tmp_path) == expected
+
+
+def test_wc102_accepts_git_repository_dependency(tmp_path):
+    repo = Repo(tmp_path).write(
+        {
+            "app/__init__.py": "",
+            "requirements.txt": "git+https://github.com/acme/paylib.git\n",
+        }
+    )
+    repo.commit()
+    repo.write({"app/a.py": "import paylib\nimport wirecheck_missing_fake_pkg\n"})
+    repo.git("add", "-A")
+
+    (finding,) = findings_for(repo.check(staged=True), "WC102")
+    assert finding.symbol == "wirecheck_missing_fake_pkg"
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        "https://example.com/downloads/requests",
+        "https://example.com/packages/paylib.whl",
+        "https://github.com/acme/paylib",
+        "https://example.com/",
+        "git+https://github.com/",
+        "git+https://[invalid/acme/paylib.git",
+    ],
+)
+def test_requirements_does_not_infer_unrelated_url_names(tmp_path, requirement):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert declared_distributions(tmp_path) == set()
+
+
+@pytest.mark.parametrize(
+    "requirement",
+    [
+        'git+https://github.com/acme/paylib.git ; python_version > "3"',
+        "--editable=git+https://github.com/acme/paylib.git",
+        "git+https://github.com/acme/mono.git#subdirectory=libs/paylib",
+        "git+https://github.com/acme/mono.git#subdirectory=libs/x&egg=paylib",
+    ],
+)
+def test_requirements_git_line_with_marker_option_or_subdirectory(tmp_path, requirement):
+    write(tmp_path, {"requirements.txt": requirement + "\n"})
+    assert "paylib" in declared_distributions(tmp_path)
