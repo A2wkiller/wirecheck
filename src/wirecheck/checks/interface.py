@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import re
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -1689,8 +1691,130 @@ def _dangling(m: Module, line: int, module: str, name: str, new_name: str) -> Fi
     return finding("WC203", Severity.ERROR, m, line, msg, hint, f"{module}.{name}")
 
 
+def bad_non_exception_raise_or_except(ctx: CheckContext) -> Iterator[Finding]:
+    """WC201: `raise` or `except` with a project class that does not inherit from `BaseException`."""
+    known: dict[str, bool] = {}  # class -> it is certainly no exception
+    for m in ctx.changed_modules():
+        source = _read_text(ctx, m.path, encoding="utf-8-sig")
+        if not source or ("raise" not in source and "except" not in source):
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Raise) and node.exc is not None:
+                if not ctx.is_new_line(m, node.lineno):
+                    continue
+                target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+                yield from _check_exception_target(ctx, m, node.lineno, "raise", target, tree, known)
+            elif isinstance(node, ast.ExceptHandler) and node.type is not None:
+                if not ctx.is_new_line(m, node.lineno):
+                    continue
+                targets = node.type.elts if isinstance(node.type, ast.Tuple) else [node.type]
+                for target in targets:
+                    yield from _check_exception_target(ctx, m, node.lineno, "except", target, tree, known)
+
+
+def _bound_names(tree: ast.Module) -> Counter[str]:
+    """How often each name is bound anywhere in the file: definitions, imports, assignments, parameters, ..."""
+    names: Counter[str] = Counter()
+    for node in ast.walk(tree):
+        match node:
+            case ast.ClassDef(name=name) | ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
+                names[name] += 1
+            case ast.alias(name=name, asname=asname):
+                names[asname or name.split(".")[0]] += 1
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
+                names[name] += 1
+            case ast.ExceptHandler(name=str(name)) | ast.MatchAs(name=str(name)) | ast.MatchStar(name=str(name)):
+                names[name] += 1
+            case ast.MatchMapping(rest=str(name)):
+                names[name] += 1
+            case ast.Global(names=declared) | ast.Nonlocal(names=declared):
+                names.update(declared)
+    return names
+
+
+def _check_exception_target(
+    ctx: CheckContext,
+    m: Module,
+    line: int,
+    kind: str,
+    target: ast.AST,
+    tree: ast.Module,
+    known: dict[str, bool],
+) -> Iterator[Finding]:
+    dotted = _dotted(target)
+    if not dotted:
+        return
+    ref = ctx.index.resolve_dotted(m, dotted)
+    if ref is None or ref.kind != "class":
+        return
+    if ref.fq not in known:
+        known[ref.fq] = _is_provably_non_exception(ctx, ref.fq)
+    if not known[ref.fq] or _bound_names(tree)[dotted.split(".")[0]] != 1:
+        return  # a local name, or one with a second definition, may be another class
+    fix_action = "raise an exception instance" if kind == "raise" else "catch an exception class"
+    yield finding(
+        "WC201",
+        Severity.ERROR,
+        m,
+        line,
+        f"`{kind}` uses `{dotted}`, which does not inherit from `BaseException`",
+        f"Make `{dotted}` inherit from `Exception` (or `BaseException`), or {fix_action}.",
+        ref.fq,
+    )
+
+
+def _is_provably_non_exception(ctx: CheckContext, fq: str) -> bool:
+    """True when `fq` and all its bases are plain in-project classes with no `BaseException` ancestor."""
+    idx = ctx.index
+    seen: set[str] = set()
+    stack = [fq]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        entry = idx.class_info(current)
+        # `Bad()` may give an exception when the class has its own `__new__`.
+        if entry is None or entry[1].dynamic or "__new__" in entry[1].methods:
+            return False
+        mod, cls_info = entry
+        try:
+            tree = ast.parse(_read_text(ctx, mod.path, encoding="utf-8-sig") or "")
+        except SyntaxError:
+            return False
+        if _bound_names(tree)[cls_info.name] != 1:
+            return False  # defined twice, e.g. in `if` and `else`
+        for raw_base in cls_info.bases:
+            core = raw_base.split("[")[0]
+            obj = getattr(builtins, core, None)
+            if isinstance(obj, type) and issubclass(obj, BaseException) and core not in mod.top_bound:
+                return False
+        for base in idx.class_bases(current):
+            if base is None:
+                return False
+            if base.kind == "builtin":
+                obj = getattr(builtins, base.qual, None)
+                if isinstance(obj, type) and issubclass(obj, BaseException):
+                    return False
+                continue
+            if base.kind == "class":
+                stack.append(base.fq)
+    return True
+
+
 RULES = {
-    "WC201": lambda ctx: chain(bad_calls(ctx), bad_replace_calls(ctx), bad_click_options(ctx), bad_flask_routes(ctx)),
+    "WC201": lambda ctx: chain(
+        bad_calls(ctx),
+        bad_replace_calls(ctx),
+        bad_click_options(ctx),
+        bad_flask_routes(ctx),
+        bad_non_exception_raise_or_except(ctx),
+    ),
     "WC202": broken_callers,
     "WC203": dangling_references,
 }

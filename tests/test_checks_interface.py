@@ -706,6 +706,89 @@ def test_wc201_surplus_positionals_silent(tmp_path, call):
     assert not findings_for(repo.check(), "WC201")
 
 
+@pytest.mark.parametrize(
+    "code",
+    [
+        "class Bad: ...\nclass Good(Exception): ...\nBad = Good\ndef f():\n    raise Bad\n",
+        "class Bad: ...\ndef f():\n    from ext import Bad\n    raise Bad\n",
+        "class Bad: ...\ndef f():\n    class Bad(Exception): ...\n    raise Bad\n",
+        "class Bad: ...\ndef f():\n    try:\n        g()\n    except OSError as Bad:\n        raise Bad\n",
+        "try:\n    from ext import Bad\nexcept ImportError:\n    class Bad: ...\ndef f():\n    raise Bad\n",
+        "import sys\nif sys.platform:\n    class Bad(Exception): ...\nelse:\n    class Bad: ...\ndef f():\n    raise Bad\n",
+        "class Bad:\n    def __new__(cls):\n        return ValueError()\ndef f():\n    raise Bad()\n",
+    ],
+    ids=["rebound", "local import", "local class", "except as", "import fallback", "if else", "new"],
+)
+def test_wc201_raise_is_silent_when_the_name_may_be_another_class(repo, code):
+    repo.write({"app/m.py": code})
+    assert not findings_for(repo.check(), "WC201")
+
+
+def test_wc201_raise_and_except_non_exception_class(repo):
+    repo.write(
+        {
+            "app/api.py": dedent(BASE["app/api.py"])
+            + dedent("""
+            class PaymentError:
+                def __init__(self, msg):
+                    self.msg = msg
+
+
+            def charge():
+                raise PaymentError("empty")
+
+
+            def handle():
+                try:
+                    return 1
+                except Plain:
+                    return 0
+        """),
+        }
+    )
+    got = findings_for(repo.check(), "WC201")
+    assert any("`raise` uses `PaymentError`" in f.message for f in got)
+    assert any("`except` uses `Plain`" in f.message for f in got)
+
+
+def test_wc201_raise_and_except_valid_and_external_stay_silent(repo):
+    repo.write(
+        {
+            "app/api.py": dedent(BASE["app/api.py"])
+            + dedent("""
+            from ext import ExternalError
+
+
+            class AppError(Exception):
+                pass
+
+
+            class SubError(AppError):
+                pass
+
+
+            class UnknownBaseError(ExternalError):
+                pass
+
+
+            def ok():
+                try:
+                    raise SubError("boom")
+                except (AppError, ValueError):
+                    return 0
+
+
+            def ok_external():
+                try:
+                    raise UnknownBaseError("ext")
+                except UnknownBaseError:
+                    return 0
+        """),
+        }
+    )
+    assert findings_for(repo.check(), "WC201") == []
+
+
 # WC202 ------------------------------------------------------------------------------
 _STORE = """\
 from abc import ABC as AbstractBase, abstractmethod as abstract
