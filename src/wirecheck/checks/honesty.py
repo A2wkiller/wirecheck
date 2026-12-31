@@ -103,6 +103,13 @@ def _placeholder_allowed(ctx: CheckContext, m: Module, sym: Symbol) -> bool:
         return True
     if any(w in sym.name.lower() for w in _NOOP_WORDS) or _is_abstract_context(ctx, m, sym):
         return True
+    if (
+        m.sets_down_revision
+        and sym.kind == "function"
+        and sym.name in {"upgrade", "downgrade"}
+        and sym.stub in {"pass", "ellipsis", "docstring"}
+    ):
+        return True  # Alembic permits empty migration hooks, including merge revisions.
     # e.g. a hook specification whose body is meant to be empty
     return any(
         d not in _ABSTRACT_DECORATORS and d not in ("staticmethod", "classmethod", "property") for d in sym.decorators
