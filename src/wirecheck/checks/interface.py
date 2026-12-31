@@ -11,8 +11,10 @@ from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import PurePosixPath
 
+from .. import gitdiff
 from ..index import _NON_SYMBOL_EXTS, ProjectIndex, Ref, _signature_trusted
 from ..model import CallSite, Finding, ImportRef, MemberAccess, Module, ParamSpec, Severity, Symbol
+from ..pyfacts import normalise_data_path
 from ..pyparse import _SUPPRESS_RE, _dotted, _ignored_rules
 from . import CheckContext, bound_spec, did_you_mean, finding, signature_hint
 from .wiring import _read_text
@@ -1370,6 +1372,74 @@ def _removed_from_module_but_in_all(ctx: CheckContext) -> Iterator[Finding]:
             )
 
 
+# A test that uses one of these reads from another folder, or no real file at all.
+_OTHER_FOLDER_OR_FILES = {"chdir", "isolated_filesystem", "mock_open"}
+
+
+# A line that only opens or looks for the file, and the mode or method that writes it.
+_READS_FILE = re.compile(r"\bopen\b|\b(?:exists|isfile|is_file|access|read_text|read_bytes)\(")
+_WRITES_FILE = re.compile(r"""['"][rbt+]*[wax][bt+]*['"]|\bwrite_(?:text|bytes)\(""")
+
+
+def _made_at_run_time(ctx: CheckContext, paths: set[str]) -> set[str]:
+    """Deleted paths that the program makes itself: git ignores them now, or its code writes or passes them on."""
+    made: set[str] = set()
+    asked = "\0".join(sorted(paths)).encode()
+    try:
+        ignored = gitdiff._git(ctx.index.root, "check-ignore", "--no-index", "-z", "--stdin", check=False, input=asked)
+        made.update(p.decode("utf-8", "replace") for p in ignored.split(b"\0") if p)
+    except gitdiff.GitError:
+        pass
+    code = {m.path for m in ctx.index.every_module() if not m.is_test}
+    if (tree := ctx.index.staged_tree) is not None:
+        texts = list(tree.read(code, ctx.config.max_file_bytes).values())
+    else:
+        texts = [_read_text(ctx, path) or "" for path in code]
+    quoted = re.compile(r"""(['"])(?:\./)?(""" + "|".join(map(re.escape, sorted(paths))) + r")\1")
+    for text in texts:
+        for line in text.splitlines() if quoted.search(text) else ():
+            if not _READS_FILE.search(line) or _WRITES_FILE.search(line):
+                made.update(match[2] for match in quoted.finditer(line))
+    return made
+
+
+def _dangling_data_files(ctx: CheckContext) -> Iterator[Finding]:
+    """WC203 (warning): deleted or renamed non-Python files still read by exact repo-relative path."""
+    deleted = ctx.changes.deleted_other
+    if not deleted:
+        return
+    # Only paths with a `/` are matched, and paths still present in the working tree are skipped.
+    gone = {
+        norm: new
+        for old, new in deleted.items()
+        if "/" in (norm := normalise_data_path(old)) and (ctx.changes.staged or not (ctx.index.root / old).exists())
+    }
+    modules = [m for m in ctx.index.every_module() if not m.parse_error]
+    read = {norm for m in modules for ref in m.path_refs if (norm := normalise_data_path(ref.name)) in gone}
+    if not read:
+        return
+    made = _made_at_run_time(ctx, read)
+    for m in modules:
+        if m.is_test and m.referenced_names & _OTHER_FOLDER_OR_FILES:
+            continue
+        reported: set[tuple[int, str]] = set()
+        for ref in m.path_refs:
+            norm = normalise_data_path(ref.name)
+            if norm not in gone or norm in made or (ref.line, norm) in reported:
+                continue
+            if any((ctx.index.root / folder / norm).exists() for folder in PurePosixPath(m.path).parents[:-1]):
+                continue  # a project in a subfolder, which runs from there
+            reported.add((ref.line, norm))
+            new_path = gone[norm]
+            if new_path:
+                msg = f"references `{norm}`, which this change renames to `{new_path}`"
+                hint = f"Update this path to `{new_path}`."
+            else:
+                msg = f"references `{norm}`, which this change deletes"
+                hint = f"Remove or update this reference, or restore `{norm}`."
+            yield finding("WC203", Severity.WARNING, m, ref.line, msg, hint, norm)
+
+
 def _dangling_methods(ctx: CheckContext) -> Iterator[Finding]:
     """WC203: calls to methods that the change deleted or renamed."""
     idx = ctx.index
@@ -1424,8 +1494,9 @@ def _ancestors(idx: ProjectIndex, cls: str) -> Iterator[str]:
 
 
 def dangling_references(ctx: CheckContext) -> Iterator[Finding]:
-    """WC203: removed or renamed symbols and modules that other code still uses."""
+    """WC203: removed or renamed symbols, modules, and data files that other code still uses."""
     yield from _removed_from_module_but_in_all(ctx)
+    yield from _dangling_data_files(ctx)
     yield from _still_started(ctx)
     yield from _dangling_methods(ctx)
     idx = ctx.index

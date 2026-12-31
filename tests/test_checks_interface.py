@@ -1500,6 +1500,319 @@ def test_deleted_module_hint_names_the_new_module_that_defines_the_name(tmp_path
     assert "deletes" in hit.message and "from app.c import f" in hit.hint
 
 
+def test_wc203_deleted_data_file_still_opened(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/rates.json": '{"usd": 1}\n',
+                "app/rates.py": 'def rates():\n    return open("data/rates.json").read()\n',
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/rates.json")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.severity.value == "warning"
+    assert (f.path, f.line) == ("app/rates.py", 2)
+    assert "data/rates.json" in f.message and "deletes" in f.message
+
+
+def test_wc203_deleted_root_data_file_and_bare_names_are_ignored(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "config.json": '{"env": "prod"}\n',
+                "package-lock.json": "{}\n",
+                "conf/config.json": '{"env": "dev"}\n',
+                "app/cfg.py": (
+                    "from pathlib import Path\n"
+                    'LOCKS = {"poetry.lock", "package-lock.json"}\n'
+                    "def load(tmp):\n"
+                    '    _ = tmp / "config.json"\n'
+                    '    _ = Path("conf") / "config.json"\n'
+                    '    return open("config.json").read()\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("config.json").delete("package-lock.json")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_deleted_data_file_guarded_and_write_calls_stay_silent(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/r.json": '{"ok": true}\n',
+                "data/s.json": '{"ok": true}\n',
+                "app/use.py": (
+                    "import os\n"
+                    "from pathlib import Path\n"
+                    "def guarded():\n"
+                    '    if os.path.exists("data/r.json"):\n'
+                    '        return open("data/r.json").read()\n'
+                    "    return None\n"
+                    "def early_return():\n"
+                    '    if not Path("data/r.json").exists():\n'
+                    "        return None\n"
+                    '    return Path("data/r.json").read_text()\n'
+                    "def expected():\n"
+                    "    try:\n"
+                    '        return open("data/r.json").read()\n'
+                    "    except FileNotFoundError:\n"
+                    "        return None\n"
+                    "def writes():\n"
+                    '    open("data/r.json", "w").write("x")\n'
+                    '    Path("data/r.json").write_text("x")\n'
+                    "def reads_bytes():\n"
+                    '    return Path("data/s.json").read_bytes()\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/r.json", "data/s.json")
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value) for f in found] == [("app/use.py", 20, "warning")]
+
+
+def test_wc203_deleted_data_file_requires_full_path(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/rates.json": '{"usd": 1}\n',
+                "app/rates.py": (
+                    "def a():\n"
+                    '    return open("rates.json").read()\n'
+                    "def b():\n"
+                    '    return open("sub/data/rates.json").read()\n'
+                    "def c():\n"
+                    '    return open("other/rates.json").read()\n'
+                    "def d():\n"
+                    '    return "https://example.com/data/rates.json"\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/rates.json")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_renamed_data_file_warns_old_path_only(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/rates.json": '{"usd": 1}\n' * 10,
+                "app/rates.py": (
+                    "def old():\n"
+                    '    return open("data/rates.json").read()\n'
+                    "def new():\n"
+                    '    return open("data/new_rates.json").read()\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.git("mv", "data/rates.json", "data/new_rates.json")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.severity.value == "warning"
+    assert (f.path, f.line) == ("app/rates.py", 2)
+    assert "data/rates.json" in f.message and "data/new_rates.json" in f.hint
+
+
+def test_wc203_data_file_multiple_refs_and_dedup_and_existing_file(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/rates.json": '{"usd": 1}\n',
+                "data/keep.json": '{"ok": true}\n',
+                "app/rates.py": (
+                    "def first():\n"
+                    '    return open("data/rates.json").read(), open("./data/rates.json").read()\n'
+                    "def second():\n"
+                    '    return open(r"data\\rates.json").read()\n'
+                    "def third():\n"
+                    '    return open("data/keep.json").read()\n'
+                ),
+                "tests/test_rates.py": (
+                    "import pytest\n"
+                    "def test_missing():\n"
+                    "    with pytest.raises(FileNotFoundError):\n"
+                    '        open("data/rates.json")\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/rates.json").write({"data/keep.json": '{"ok": false}\n'})
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value) for f in found] == [
+        ("app/rates.py", 2, "warning"),
+        ("app/rates.py", 4, "warning"),
+    ]
+
+
+def test_wc203_data_file_in_tests_warns_unless_expected_file_error(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "tests/fixtures/rates.json": '{"usd": 1}\n',
+                "data/rates.json": '{"usd": 1}\n',
+                "tests/test_rates.py": (
+                    "import unittest\n"
+                    "import pytest\n"
+                    "def test_fixture():\n"
+                    '    return open("tests/fixtures/rates.json").read()\n'
+                    "def test_plain_missing():\n"
+                    '    return open("data/rates.json").read()\n'
+                    "def test_wrong_error():\n"
+                    "    with pytest.raises(ValueError):\n"
+                    '        open("data/rates.json")\n'
+                    "def test_broad_error():\n"
+                    "    with pytest.raises(Exception):\n"
+                    '        open("data/rates.json")\n'
+                    "def test_expected_pytest():\n"
+                    "    with pytest.raises(FileNotFoundError):\n"
+                    '        open("data/rates.json")\n'
+                    "    with pytest.raises(OSError):\n"
+                    '        open("data/rates.json")\n'
+                    "class Case(unittest.TestCase):\n"
+                    "    def test_expected_unittest(self):\n"
+                    "        with self.assertRaises(FileNotFoundError):\n"
+                    '            open("data/rates.json")\n'
+                    "        with self.assertRaisesRegex(OSError, 'missing'):\n"
+                    '            open("data/rates.json")\n'
+                    '        self.assertRaises(FileNotFoundError, open, "data/rates.json")\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("tests/fixtures/rates.json").delete("data/rates.json")
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value) for f in found] == [
+        ("tests/test_rates.py", 4, "warning"),
+        ("tests/test_rates.py", 6, "warning"),
+        ("tests/test_rates.py", 9, "warning"),
+        ("tests/test_rates.py", 12, "warning"),
+    ]
+
+
+def test_wc203_python_deletion_remains_error(tmp_path):
+    repo = Repo(tmp_path).write({"app/extra.py": "VALUE = 1\n", "app/use.py": "from app.extra import VALUE\n"}).commit()
+    repo.delete("app/extra.py")
+    (f,) = findings_for(repo.check(), "WC203")
+    assert f.severity.value == "error"
+
+
+def test_wc203_data_file_internal_separators_and_absolute_path(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/r.json": '{"ok": true}\n',
+                "app/use.py": (
+                    "def a():\n"
+                    '    return open("data/./r.json").read()\n'
+                    "def b():\n"
+                    '    return open("data//r.json").read()\n'
+                    "def c():\n"
+                    '    return open("/data/r.json").read()\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/r.json")
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value) for f in found] == [
+        ("app/use.py", 2, "warning"),
+        ("app/use.py", 4, "warning"),
+    ]
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize(
+    "files",
+    [
+        {".gitignore": "data/\n"},
+        {"app/make.py": "import shutil\n\n\ndef make():\n    shutil.copy('a.json', 'data/r.json')\n"},
+    ],
+    ids=["ignored by git", "written by the code"],
+)
+def test_wc203_deleted_data_file_that_the_program_makes_is_silent(tmp_path, files, staged):
+    read = "def rates():\n    return open('data/r.json').read()\n"
+    repo = Repo(tmp_path).write({"app/__init__.py": "", "app/m.py": read, "data/r.json": "{}\n"}).commit()
+    repo.write(files).delete("data/r.json")
+    repo.git("add", "-A")
+    assert not findings_for(repo.check(staged=staged), "WC203")
+
+
+@pytest.mark.parametrize(
+    ("path", "code"),
+    [
+        (
+            "tests/test_a.py",
+            "def test_a(tmp_path, monkeypatch):\n    monkeypatch.chdir(tmp_path)\n    make()\n    {}\n",
+        ),
+        ("tests/test_a.py", "def test_a():\n    with CliRunner().isolated_filesystem():\n        {}\n"),
+        ("svc/app/m.py", "def rates():\n    return {}\n"),
+    ],
+    ids=["chdir", "isolated", "subfolder project"],
+)
+def test_wc203_deleted_data_file_read_from_another_folder_is_silent(tmp_path, path, code):
+    old = {path: code.format("open('data/r.json').read()"), "data/r.json": "{}\n", "svc/data/r.json": "{}\n"}
+    repo = Repo(tmp_path).write(old).commit().delete("data/r.json")
+    assert not findings_for(repo.check(), "WC203")
+
+
+def test_wc203_maintainer_followup_cases(tmp_path):
+    repo = (
+        Repo(tmp_path)
+        .write(
+            {
+                "data/r.json": '{"ok": true}\n',
+                "app/use.py": (
+                    "import os\n"
+                    "def caught_broad():\n"
+                    "    try:\n"
+                    '        return open("data/r.json").read()\n'
+                    "    except Exception:\n"
+                    "        return None\n"
+                    "def bool_guard():\n"
+                    '    return os.path.exists("data/r.json") and open("data/r.json").read()\n'
+                    "def unguarded():\n"
+                    '    return open("data/r.json").read()\n'
+                ),
+                "tests/test_tmp.py": (
+                    "def test_in_tmp(monkeypatch, tmp_path):\n"
+                    "    monkeypatch.chdir(tmp_path)\n"
+                    '    (tmp_path / "data").mkdir()\n'
+                    '    (tmp_path / "data/r.json").write_text("x")\n'
+                    '    return open("data/r.json").read()\n'
+                ),
+            }
+        )
+        .commit()
+    )
+    repo.delete("data/r.json")
+    found = findings_for(repo.check(), "WC203")
+    assert [(f.path, f.line, f.severity.value) for f in found] == [("app/use.py", 10, "warning")]
+    # The program writes the file itself, so every read of it is fine.
+    write = "def write():\n    with open('data/r.json', 'w') as h:\n        h.write('x')\n"
+    repo.write({"app/make.py": write})
+    assert not findings_for(repo.check(), "WC203")
+
+
 # WC201: dataclasses.replace / _replace ----------------------------------------------
 def _replace_use(imports: str, body: str) -> dict:
     return _append("app/api.py", f"{imports}\n\n\ndef bump(p: Point):\n    return {body}\n")
