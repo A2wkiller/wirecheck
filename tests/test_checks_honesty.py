@@ -2587,3 +2587,164 @@ def test_wc403_asserts_two_helpers_deep_are_not_lost(repo):
     repo.write({"tests/test_h.py": before}).commit()
     repo.write({"tests/test_h.py": after})
     assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_loses_automatic_triggers(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("[push, pull_request]", "workflow_dispatch")})
+
+    findings = findings_for(repo.check(), "WC403")
+    assert any("no longer runs" in f.message for f in findings)
+
+
+def test_wc403_workflow_retains_automatic_trigger(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("[push, pull_request]", "pull_request")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_already_manual(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("workflow_dispatch", "repository_dispatch")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_workflow_trigger_formats():
+    from wirecheck.checks.honesty import _workflow_triggers
+
+    cases = [
+        ("on: push", {"push"}),
+        ("on: [push, pull_request]", {"push", "pull_request"}),
+        ("on: workflow_dispatch", {"workflow_dispatch"}),
+        ("on: 'push'", {"push"}),
+        ("on: push # comment", {"push"}),
+        ("on:\n  push:\n  pull_request:", {"push", "pull_request"}),
+        ("on:\n  - push\n  - pull_request", {"push", "pull_request"}),
+        (
+            "on:\n  push:\n    branches:\n      - main",
+            {"push"},
+        ),
+    ]
+
+    for source, expected in cases:
+        assert _workflow_triggers(source) == (1, expected)
+
+
+def test_wc403_workflow_trigger_ambiguous():
+    from wirecheck.checks.honesty import _workflow_triggers
+
+    for source in [
+        "on: *events",
+        "on:\n  - push\n  workflow_dispatch:",
+        "on: &events",
+        "on: [push,",
+        "on: push\non: workflow_dispatch",
+        "on: {push: {}, pull_request: {}}",
+    ]:
+        assert _workflow_triggers(source) is None
+
+
+def test_wc403_workflow_block_trigger_removal(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("  push:\n  pull_request:\n", "")})
+
+    assert any("no longer runs" in f.message for f in findings_for(repo.check(), "WC403"))
+
+
+def test_wc403_workflow_staged_trigger_removal(repo):
+    path = ".github/workflows/ci.yml"
+    original = """name: CI
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pytest
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("on: push", "on: workflow_dispatch")})
+    repo.git("add", path)
+    repo.write({path: original})
+
+    assert any("no longer runs" in f.message for f in findings_for(repo.check(staged=True), "WC403"))
+
+
+def test_wc403_workflow_without_tests(repo):
+    path = ".github/workflows/build.yml"
+    original = """name: Build
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo building
+"""
+    repo.write({path: original}).commit()
+    repo.write({path: original.replace("on: push", "on: workflow_dispatch")})
+
+    assert not findings_for(repo.check(), "WC403")
+
+
+@pytest.mark.parametrize(
+    ("trigger", "extra", "reported"),
+    [
+        ("workflow_dispatch", {}, True),
+        ("workflow_dispatch", {".github/workflows/lint.yml": ("push", "ruff check")}, True),
+        ("workflow_dispatch", {".github/workflows/nightly.yml": ("workflow_dispatch", "pytest")}, True),
+        ("workflow_dispatch", {".github/workflows/tests.yml": ("push", "pytest")}, False),
+        ("workflow_dispatch", {".gitlab-ci.yml": ("push", "pytest")}, False),
+        ("workflow_call", {}, False),
+        ("merge_group", {}, False),
+        ("pull_request_target", {}, False),
+        ("workflow_run", {}, False),
+    ],
+)
+def test_wc403_removed_trigger_when_something_else_starts_the_tests(tmp_path, trigger, extra, reported):
+    def workflow(on, run):
+        return f"on: {on}\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: {run}\n"
+
+    path = ".github/workflows/ci.yml"
+    repo = Repo(tmp_path).write({path: workflow("push", "pytest")}).commit("base")
+    repo.write({path: workflow(trigger, "pytest"), **{p: workflow(*args) for p, args in extra.items()}})
+    assert bool(findings_for(repo.check(), "WC403")) is reported
